@@ -1,5 +1,6 @@
 {
   "name": "@brioi-ai/mcp",
+  "mcpName": "com.brioi/mcp",
   "version": "1.0.1",
   "description": "Official Brioi Model Context Protocol (MCP) server — live multimodal AI pricing, docs, status, image, video, audio & LLM generation over Remote Streamable HTTP (OAuth 2.1) and Local Stdio.",
   "type": "module",

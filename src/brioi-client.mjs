@@ -657,7 +657,7 @@ export async function submitAndPollImage(spec, params, {
   const sourcePaths = Array.isArray(params.source_paths) ? params.source_paths : []
   const sourceUrls = Array.isArray(params.source_urls) ? params.source_urls : []
   if (sourcePaths.length > 0 && !allowLocalFiles) {
-    throw new Error('Remote MCP server cannot read local file paths directly. First call prepare_upload to get a free presigned PUT upload URL, upload your file, and pass the resulting HTTPS url in source_urls (or use local brioi-mcp-stdio.mjs from https://github.com/brioi-ai/brioi-mcp/releases).')
+    throw new Error('Remote MCP server cannot read local file paths directly. First call prepare_upload to get a free presigned PUT upload URL, upload your file, and pass the resulting HTTPS url in source_urls (or use local npx -y @brioi-ai/mcp@latest stdio mode).')
   }
 
   const sizeUpper = String(params.size || spec.defaultSize || '1K').toUpperCase()
