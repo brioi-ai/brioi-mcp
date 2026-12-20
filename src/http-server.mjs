@@ -1,0 +1,395 @@
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { fetchTokenUsage, getBaseUrl, sanitizeErrorText } from './brioi-client.mjs'
+import { OAuthStore } from './oauth.mjs'
+import { createBrioiMcpServer, SERVER_VERSION } from './server.mjs'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const PUBLIC_DIR = join(__dirname, '..', 'public')
+
+const MAX_BODY_BYTES = 1_048_576 // 1 MiB
+
+function readScriptAsset(name) {
+  try {
+    return readFileSync(join(PUBLIC_DIR, name), 'utf8')
+  } catch {
+    return null
+  }
+}
+
+function sendJson(res, status, body, extraHeaders = {}) {
+  const payload = JSON.stringify(body)
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  })
+  res.end(payload)
+}
+
+async function readBody(req) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > MAX_BODY_BYTES) {
+      throw Object.assign(new Error('Request body too large'), { status: 413 })
+    }
+    chunks.push(chunk)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8')
+  const ct = String(req.headers['content-type'] || '').toLowerCase()
+  if (ct.includes('application/x-www-form-urlencoded')) {
+    return Object.fromEntries(new URLSearchParams(raw).entries())
+  }
+  if (!raw.trim()) return {}
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw Object.assign(new Error('Invalid JSON body'), { status: 400 })
+  }
+}
+
+function getCorsHeaders(req, { restrictToConsentOrigin = false, consentOrigin = 'https://vip.brioi.com' } = {}) {
+  const origin = String(req.headers.origin || '')
+  if (restrictToConsentOrigin) {
+    if (origin === consentOrigin) {
+      return {
+        'Access-Control-Allow-Origin': consentOrigin,
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        Vary: 'Origin',
+      }
+    }
+    return { Vary: 'Origin' }
+  }
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version',
+    'Access-Control-Expose-Headers': 'Mcp-Session-Id, WWW-Authenticate',
+  }
+}
+
+function parseBearer(req) {
+  const auth = String(req.headers.authorization || '').trim()
+  const match = /^Bearer\s+(.+)$/i.exec(auth)
+  return match ? match[1].trim() : ''
+}
+
+export function createBrioiHttpApp({
+  publicOrigin = process.env.MCP_PUBLIC_ORIGIN || 'https://mcp.brioi.com',
+  consentUrl = process.env.MCP_CONSENT_URL || 'https://vip.brioi.com/oauth/mcp',
+  consentOrigin = new URL(process.env.MCP_CONSENT_URL || 'https://vip.brioi.com/oauth/mcp').origin,
+  dbPath = process.env.MCP_DB_PATH || ':memory:',
+  oauthSecret = process.env.MCP_OAUTH_SECRET || 'dev-local-secret-change-in-prod-32bytes',
+  baseUrl = getBaseUrl(),
+  fetchImpl = fetch,
+  verifyKeyOnline = true,
+} = {}) {
+  const cleanOrigin = publicOrigin.replace(/\/+$/, '')
+  const store = new OAuthStore({ dbPath, secret: oauthSecret })
+
+  const protectedResourceMeta = {
+    resource: `${cleanOrigin}/mcp`,
+    authorization_servers: [cleanOrigin],
+    scopes_supported: ['mcp'],
+    bearer_methods_supported: ['header'],
+    resource_name: 'Brioi MCP',
+    resource_documentation: 'https://brioi.com/mcp/',
+  }
+
+  const authServerMeta = {
+    issuer: cleanOrigin,
+    authorization_endpoint: `${cleanOrigin}/oauth/authorize`,
+    token_endpoint: `${cleanOrigin}/oauth/token`,
+    registration_endpoint: `${cleanOrigin}/oauth/register`,
+    revocation_endpoint: `${cleanOrigin}/oauth/revoke`,
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    token_endpoint_auth_methods_supported: ['none'],
+    code_challenge_methods_supported: ['S256'],
+    scopes_supported: ['mcp'],
+    service_documentation: 'https://brioi.com/mcp/',
+  }
+
+  const installSh = readScriptAsset('install.sh')
+  const installPs1 = readScriptAsset('install.ps1')
+
+  async function handleMcp(req, res, { mode, apiKey }) {
+    const cors = getCorsHeaders(req)
+    for (const [k, v] of Object.entries(cors)) res.setHeader(k, v)
+
+    if (req.method === 'GET' || req.method === 'DELETE') {
+      // Stateless Streamable HTTP server returns 405 for standalone SSE stream or session delete per MCP spec.
+      return sendJson(res, 405, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed on stateless MCP endpoint; use POST.' },
+        id: null,
+      }, { Allow: 'POST, OPTIONS', ...cors })
+    }
+
+    let parsedBody
+    try {
+      parsedBody = await readBody(req)
+    } catch (err) {
+      return sendJson(res, err.status || 400, {
+        jsonrpc: '2.0',
+        error: { code: -32700, message: err.message },
+        id: null,
+      }, cors)
+    }
+
+    const mcpServer = createBrioiMcpServer({
+      mode,
+      apiKey,
+      baseUrl,
+      fetchImpl,
+    })
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    })
+
+    res.on('close', () => {
+      transport.close().catch(() => {})
+      mcpServer.close().catch(() => {})
+    })
+
+    await mcpServer.connect(transport)
+    await transport.handleRequest(req, res, parsedBody)
+  }
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url || '/', cleanOrigin)
+    const path = url.pathname.replace(/\/+$/, '') || '/'
+
+    try {
+      // CORS preflight
+      if (req.method === 'OPTIONS') {
+        const isConsentApi = path.startsWith('/oauth/tx/') || path === '/oauth/complete'
+        res.writeHead(204, getCorsHeaders(req, { restrictToConsentOrigin: isConsentApi, consentOrigin }))
+        return res.end()
+      }
+
+      // Health & Landing
+      if (path === '/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'brioi-mcp',
+          version: SERVER_VERSION,
+          endpoints: {
+            mcp: `${cleanOrigin}/mcp`,
+            public: `${cleanOrigin}/public`,
+            docs: 'https://brioi.com/mcp/',
+          },
+        })
+      }
+
+      if (path === '/' && req.method === 'GET') {
+        const accept = String(req.headers.accept || '')
+        if (accept.includes('text/html')) {
+          res.writeHead(302, { Location: 'https://brioi.com/mcp/' })
+          return res.end()
+        }
+        return sendJson(res, 200, {
+          name: 'Brioi MCP',
+          version: SERVER_VERSION,
+          mcp: `${cleanOrigin}/mcp`,
+          public: `${cleanOrigin}/public`,
+          docs: 'https://brioi.com/mcp/',
+          install: `curl -fsSL ${cleanOrigin}/install.sh | bash`,
+        })
+      }
+
+      // One-liner install scripts
+      if (path === '/install.sh' && req.method === 'GET' && installSh) {
+        res.writeHead(200, { 'Content-Type': 'text/x-shellscript; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+        return res.end(installSh)
+      }
+      if (path === '/install.ps1' && req.method === 'GET' && installPs1) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' })
+        return res.end(installPs1)
+      }
+
+      // RFC 9728 OAuth Protected Resource Metadata
+      if (
+        (path === '/.well-known/oauth-protected-resource' ||
+          path === '/.well-known/oauth-protected-resource/mcp' ||
+          path === '/mcp/.well-known/oauth-protected-resource') &&
+        req.method === 'GET'
+      ) {
+        return sendJson(res, 200, protectedResourceMeta, getCorsHeaders(req))
+      }
+
+      // RFC 8414 OAuth Authorization Server Metadata (+ OIDC fallback)
+      if (
+        (path === '/.well-known/oauth-authorization-server' ||
+          path === '/.well-known/oauth-authorization-server/mcp' ||
+          path === '/.well-known/openid-configuration') &&
+        req.method === 'GET'
+      ) {
+        return sendJson(res, 200, authServerMeta, getCorsHeaders(req))
+      }
+
+      // RFC 7591 Dynamic Client Registration
+      if (path === '/oauth/register' && req.method === 'POST') {
+        const body = await readBody(req)
+        const registered = store.registerClient(body)
+        return sendJson(res, 201, registered, getCorsHeaders(req))
+      }
+
+      // OAuth 2.1 Authorization Endpoint -> validates PKCE + redirects to vip.brioi.com/oauth/mcp
+      if (path === '/oauth/authorize' && req.method === 'GET') {
+        const q = Object.fromEntries(url.searchParams.entries())
+        if (q.response_type && q.response_type !== 'code') {
+          return sendJson(res, 400, { error: 'unsupported_response_type', error_description: 'Only response_type=code is supported' })
+        }
+        const tx = store.createAuthorizeTx({
+          client_id: q.client_id,
+          redirect_uri: q.redirect_uri,
+          code_challenge: q.code_challenge,
+          code_challenge_method: q.code_challenge_method || 'S256',
+          state: q.state || '',
+          scope: q.scope || 'mcp',
+          resource: q.resource || '',
+        })
+        const target = new URL(consentUrl)
+        target.searchParams.set('tx', tx.tx_id)
+        res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' })
+        return res.end()
+      }
+
+      // Consent page metadata lookup (CORS strictly restricted to https://vip.brioi.com)
+      if (path.startsWith('/oauth/tx/') && req.method === 'GET') {
+        const txId = decodeURIComponent(path.slice('/oauth/tx/'.length))
+        const cors = getCorsHeaders(req, { restrictToConsentOrigin: true, consentOrigin })
+        const summary = store.getTxSummary(txId)
+        if (!summary) {
+          return sendJson(res, 404, { error: 'invalid_tx', error_description: 'Authorization request expired or not found.' }, cors)
+        }
+        return sendJson(res, 200, summary, cors)
+      }
+
+      // Consent page completion -> verifies key against vip.brioi.com, encrypts & issues one-time auth code
+      if (path === '/oauth/complete' && req.method === 'POST') {
+        const cors = getCorsHeaders(req, { restrictToConsentOrigin: true, consentOrigin })
+        const origin = String(req.headers.origin || '')
+        if (origin && origin !== consentOrigin) {
+          return sendJson(res, 403, { error: 'forbidden_origin' }, cors)
+        }
+        const body = await readBody(req)
+        const apiKey = String(body.api_key || '').trim()
+        if (!apiKey.startsWith('sk-')) {
+          return sendJson(res, 400, { error: 'invalid_key', error_description: 'Valid Brioi sk- token required.' }, cors)
+        }
+        if (verifyKeyOnline) {
+          try {
+            await fetchTokenUsage({ apiKey, baseUrl, fetchImpl })
+          } catch (err) {
+            return sendJson(res, 400, {
+              error: 'key_verification_failed',
+              error_description: sanitizeErrorText(err?.message || 'Could not verify Brioi token'),
+            }, cors)
+          }
+        }
+        const completed = store.completeTx({
+          tx_id: body.tx,
+          api_key: apiKey,
+          token_name: body.token_name || '',
+          username: body.username || '',
+          token_expires_at: body.expires_at ? Number(body.expires_at) : null,
+        })
+        return sendJson(res, 200, completed, cors)
+      }
+
+      // OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
+      if (path === '/oauth/token' && req.method === 'POST') {
+        const body = await readBody(req)
+        const grantType = String(body.grant_type || '')
+        let tokenResponse
+        if (grantType === 'authorization_code') {
+          tokenResponse = store.exchangeAuthorizationCode({
+            code: body.code,
+            code_verifier: body.code_verifier,
+            redirect_uri: body.redirect_uri,
+            client_id: body.client_id,
+          })
+        } else if (grantType === 'refresh_token') {
+          tokenResponse = store.exchangeRefreshToken({
+            refresh_token: body.refresh_token,
+            client_id: body.client_id,
+          })
+        } else {
+          return sendJson(res, 400, { error: 'unsupported_grant_type', error_description: 'Supported: authorization_code, refresh_token' }, getCorsHeaders(req))
+        }
+        return sendJson(res, 200, tokenResponse, getCorsHeaders(req))
+      }
+
+      // OAuth Token Revocation (RFC 7009)
+      if (path === '/oauth/revoke' && req.method === 'POST') {
+        const body = await readBody(req)
+        if (body.token) store.revokeToken(body.token)
+        return sendJson(res, 200, { revoked: true }, getCorsHeaders(req))
+      }
+
+      // Public Zero-Auth MCP Endpoint (6 read-only tools: live pricing, cost estimation, docs, status)
+      if (path === '/public' || path === '/docs') {
+        return await handleMcp(req, res, { mode: 'public', apiKey: '' })
+      }
+
+      // Primary Authenticated MCP Endpoint (OAuth 2.1 + Bearer sk- dual auth, all 13 tools)
+      if (path === '/mcp') {
+        const bearer = parseBearer(req)
+        const resolved = bearer ? store.resolveAccessToken(bearer) : null
+        if (!resolved) {
+          return sendJson(
+            res,
+            401,
+            {
+              error: 'unauthorized',
+              error_description: 'Sign in with Brioi OAuth or send Authorization: Bearer sk-your-brioi-key. For unauthenticated live pricing and docs, use https://mcp.brioi.com/public.',
+            },
+            {
+              ...getCorsHeaders(req),
+              'WWW-Authenticate': `Bearer resource_metadata="${cleanOrigin}/.well-known/oauth-protected-resource/mcp", scope="mcp"`,
+            },
+          )
+        }
+        return await handleMcp(req, res, { mode: 'remote', apiKey: resolved.apiKey })
+      }
+
+      return sendJson(res, 404, { error: 'not_found', message: 'Use /mcp (OAuth/Key) or /public (zero-auth pricing & docs).' })
+    } catch (err) {
+      const status = err?.status || 500
+      const code = err?.code || (status >= 500 ? 'server_error' : 'invalid_request')
+      return sendJson(res, status, {
+        error: code,
+        error_description: sanitizeErrorText(err?.message || 'Unexpected error'),
+      }, getCorsHeaders(req))
+    }
+  })
+
+  return { server, store }
+}
+
+// Run standalone when invoked directly
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const host = process.env.MCP_HOST || '127.0.0.1'
+  const port = Number(process.env.MCP_PORT || 18120)
+  const { server, store } = createBrioiHttpApp()
+  server.listen(port, host, () => {
+    console.log(`[brioi-mcp] listening on http://${host}:${port} (v${SERVER_VERSION})`)
+  })
+  const shutdown = () => {
+    server.close(() => {
+      store.close()
+      process.exit(0)
+    })
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+}

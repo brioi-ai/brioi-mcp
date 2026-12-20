@@ -1,0 +1,107 @@
+# Brioi MCP
+
+Official Model Context Protocol (MCP) server for **[Brioi](https://brioi.com)** — one unified balance across flagship AI video (**Seedance 2.6 / 2.5**, **Kling 4.5 Preview**, **Muse Video 2.0**, **PixVerse V7**, **HappyWan**, **Wan 3.0**), image (**Nano Banana 3 1K–8K**, **GPT Image 2.6**, **Seedream 5.5**, **Muse Image 2.0**), audio (**Seed Audio 1.5**, **Gemini 3.8 Flash TTS**), and language models (**Claude 5.5**, **GPT-6.3 Astra**, **Gemini 4**, **DeepSeek V4**, **Qwen 4 Max**).
+
+<p>
+  <a href="https://claude.ai/customize/connectors?modal=add-custom-connector&amp;connectorName=Brioi&amp;connectorUrl=https%3A%2F%2Fmcp.brioi.com%2Fmcp"><img src="https://img.shields.io/badge/Add%20to%20Claude-D97757?style=for-the-badge&amp;logo=claude&amp;logoColor=white" alt="Add to Claude" height="28"/></a>
+  <a href="https://brioi.com/mcp/"><img src="https://img.shields.io/badge/Setup%20Guide-111111?style=for-the-badge" alt="Setup Guide" height="28"/></a>
+  <a href="https://brioi.com/en/pricing/"><img src="https://img.shields.io/badge/Live%20Pricing-E1A34A?style=for-the-badge&amp;logoColor=111111" alt="Live Pricing" height="28"/></a>
+</p>
+
+<!-- mcp-name: io.github.brioi-ai/brioi-mcp -->
+
+## Two Hosted Endpoints (Zero Install)
+
+| Endpoint | Auth | Tools | Best For |
+| :--- | :--- | :---: | :--- |
+| **`https://mcp.brioi.com/mcp`** | **OAuth 2.1 (browser sign-in)** or `Authorization: Bearer sk-...` | **13 tools** | Full multimodal generation, cost estimation, balance check, docs & status |
+| **`https://mcp.brioi.com/public`** | **None (zero auth)** | **6 read-only tools** | Instant live pricing comparison, workload cost estimation, docs search & status check without signing in |
+
+> **Spend-capped OAuth keys:** When you approve browser sign-in on `vip.brioi.com/oauth/mcp`, Brioi automatically creates a dedicated key named `MCP · <client>` with an editable spend cap (default `$10`) and expiry (default 30 days). You can inspect every request, change the cap, or revoke access anytime in [`vip.brioi.com/keys`](https://vip.brioi.com/keys).
+
+## Quick Setup
+
+### One-Line Auto-Installer (Claude Code, Codex, Cursor, VS Code, Windsurf, OpenCode)
+
+```bash
+# macOS / Linux
+curl -fsSL https://mcp.brioi.com/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://mcp.brioi.com/install.ps1 | iex
+```
+
+### Claude Code
+
+```bash
+claude mcp add --transport http --scope user brioi https://mcp.brioi.com/mcp
+# Inside Claude Code, run /mcp -> select brioi -> Authenticate
+```
+
+### Codex CLI
+
+```bash
+codex mcp add brioi --url https://mcp.brioi.com/mcp
+codex mcp login brioi
+```
+
+### Claude Web / Desktop & ChatGPT
+
+Add a Custom Connector with Remote Server URL **`https://mcp.brioi.com/mcp`** and click Connect to approve OAuth in your browser.
+
+### Local Stdio Mode (Automatic Local File Upload & Download to `~/Downloads/BrioiMedia`)
+
+```json
+{
+  "mcpServers": {
+    "brioi": {
+      "command": "npx",
+      "args": ["-y", "@brioi-ai/mcp@latest"],
+      "env": {
+        "BRIOI_API_KEY": "sk-your-brioi-key"
+      }
+    }
+  }
+}
+```
+
+## Tools (13 Total)
+
+| Tool | Auth | Charge | Purpose |
+| :--- | :---: | :---: | :--- |
+| `search_models` | Public | Free | Search live Brioi models by modality/vendor/keyword with USD/CNY rates & official reference prices |
+| `get_model` | Public | Free | Inspect live parameters, resolutions, durations, pricing & docs for a model |
+| `estimate_cost` | Public | Free | Deterministic budget estimator across LLM tokens (w/ cache read), per-second video/audio, token-billed Seedance 2.6 Ark, per-call images & capped image tokens |
+| `search_docs` | Public | Free | Search 34+ bilingual (en/zh) Brioi API guides |
+| `get_doc` | Public | Free | Read full Markdown documentation by slug |
+| `get_service_status` | Public | Free | Live gateway status, active incidents & 24h model availability |
+| `prepare_upload` | OAuth / Key | **Free** | Get a free 20h presigned PUT URL (`POST /v1/media/upload`, works even at $0 balance) for reference images/videos/audio |
+| `generate_image` | OAuth / Key | Paid | Generate or edit 1–4 images (Nano Banana 3 1K–8K, GPT Image 2.6 w/ GIF, Seedream 5.5, Muse Image 2.0) with `dry_run` & `max_cost_usd` guard |
+| `generate_video` | OAuth / Key | Paid | Submit async video jobs (Seedance 2.6/2.5, Kling 4.5 + 480p→1080p finalize, Muse Video 2.0, PixVerse V7, HappyWan) with `dry_run` & `max_cost_usd` guard |
+| `generate_audio` | OAuth / Key | Paid | Generate speech (Gemini 3.8 Flash TTS) or audio/music/stems/dubbing (Seed Audio 1.5) |
+| `test_chat` | OAuth / Key | Paid | Lightweight non-streaming LLM test message (Claude 5.5, GPT-6.3, Gemini 4, DeepSeek V4, Qwen 4 Max) |
+| `get_task` | OAuth / Key | Free | Poll async video/image/audio task with `wait_seconds`; failed async tasks are refunded automatically |
+| `get_balance` | OAuth / Key | Free | Inspect MCP key remaining cap, spend, expiry & wallet balance (read-only) |
+
+*(Local stdio mode also includes `open_media` to open saved files in `~/Downloads/BrioiMedia/`.)*
+
+## Development & Verification
+
+```bash
+npm ci
+npm run check
+```
+
+## Links
+
+- MCP Landing & Showcase: https://brioi.com/mcp/
+- Live Pricing Table: https://brioi.com/en/pricing/
+- API Documentation: https://brioi.com/en/docs/
+- Companion Agent Skills & CLI: https://github.com/brioi-ai/skills
+- Enterprise Procurement & Team Budgets: https://brioi.com/en/enterprise/
+
+## License
+
+MIT

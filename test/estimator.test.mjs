@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { checkWalletGuardrail, estimateModelCost } from '../src/estimator.mjs'
+
+test('estimates LLM per_million_tokens with prompt cache read', () => {
+  const model = {
+    id: 'claude-sonnet-5-5',
+    name: 'Claude Sonnet 5.5',
+    billing: 'per_million_tokens',
+    inputPer1MTokensUsd: 1.5,
+    outputPer1MTokensUsd: 7.5,
+    cacheReadPer1MTokensUsd: 0.15,
+    inputPer1MTokensCny: 10,
+    outputPer1MTokensCny: 50,
+    cacheReadPer1MTokensCny: 1,
+  }
+  const res = estimateModelCost(model, {
+    input_tokens: 100_000,
+    cached_input_tokens: 80_000,
+    output_tokens: 4_000,
+  })
+  // uncached 20k * 1.5/1M = 0.03; cached 80k * 0.15/1M = 0.012; output 4k * 7.5/1M = 0.03 -> total 0.072
+  assert.equal(res.estimatedUsd, 0.072)
+  assert.equal(res.breakdown.uncachedInputTokens, 20_000)
+})
+
+test('estimates per_second video and Seedance 2.6 Ark token-billed clip', () => {
+  const perSec = estimateModelCost({
+    id: 'seedance-2-6',
+    name: 'Seedance 2.6',
+    billing: 'per_second',
+    perSecondUsd: { '*': 0.109 },
+    perSecondCny: { '*': 0.7248 },
+  }, { duration: 10 })
+  assert.equal(perSec.estimatedUsd, 1.09)
+
+  const ark = estimateModelCost({
+    id: 'doubao-seedance-2-6-261215',
+    name: 'Seedance 2.6 Ark',
+    billing: 'per_million_video_tokens',
+    exampleClips: [
+      { label: '720p · 5s', resolution: '720p', videoInput: 'none', tokens: 108000, estimatedCny: 4.3848, estimatedUsd: 0.658 },
+    ],
+  }, { duration: 10, resolution: '720p' })
+  assert.equal(ark.estimatedUsd, 1.316)
+  assert.equal(ark.estimatedTokens, 216000)
+})
+
+test('estimates per_call and capped_image_tokens models', () => {
+  const nb3 = estimateModelCost({
+    id: 'nano-banana-3',
+    name: 'Nano Banana 3',
+    billing: 'per_call',
+    perCallUsd: { '1K': 0.03, '4K': 0.12 },
+    perCallCny: { '1K': 0.2, '4K': 0.8 },
+  }, { size: '4K', count: 2 })
+  assert.equal(nb3.estimatedUsd, 0.24)
+
+  const gptImg = estimateModelCost({
+    id: 'gpt-image-2.6-flare',
+    name: 'GPT Image 2.6 Flare',
+    billing: 'capped_image_tokens',
+    outputFloorPerRequestUsd: 0.0135,
+    capPerImageUsd: 0.0225,
+    outputFloorPerRequestCny: 0.09,
+    capPerImageCny: 0.15,
+  }, { count: 3 })
+  assert.equal(gptImg.minEstimatedUsd, 0.0405)
+  assert.equal(gptImg.maxEstimatedUsd, 0.0675)
+})
+
+test('wallet guardrails enforce max_cost_usd and high-cost confirmations', () => {
+  const overCap = checkWalletGuardrail({
+    spec: { kind: 'video', defaultResolution: '720p', defaultDuration: 5 },
+    params: { max_cost_usd: 0.5 },
+    estimate: { estimatedUsd: 1.09, estimatedCny: 7.25 },
+  })
+  assert.equal(overCap.blocked, true)
+  assert.match(overCap.reason, /max_cost_usd/)
+
+  const highResBlocked = checkWalletGuardrail({
+    spec: { kind: 'image', highCostSizes: ['8K'] },
+    params: { size: '8K' },
+    estimate: { estimatedUsd: 0.4, estimatedCny: 2.6 },
+  })
+  assert.equal(highResBlocked.blocked, true)
+
+  const confirmed = checkWalletGuardrail({
+    spec: { kind: 'image', highCostSizes: ['8K'] },
+    params: { size: '8K', confirm_high_cost: true },
+    estimate: { estimatedUsd: 0.4, estimatedCny: 2.6 },
+  })
+  assert.equal(confirmed.blocked, false)
+})

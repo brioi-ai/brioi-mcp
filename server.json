@@ -1,0 +1,40 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.brioi-ai/brioi-mcp",
+  "title": "Brioi AI Gateway MCP",
+  "description": "Unified MCP for Brioi multimodal AI APIs: live pricing & cost estimation, docs, status, Seedance/Kling/Muse video, Nano Banana/GPT Image/Seedream, audio & LLM testing.",
+  "websiteUrl": "https://brioi.com/mcp/",
+  "repository": {
+    "url": "https://github.com/brioi-ai/brioi-mcp",
+    "source": "github"
+  },
+  "version": "1.0.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.brioi.com/mcp"
+    },
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.brioi.com/public"
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@brioi-ai/mcp",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "BRIOI_API_KEY",
+          "description": "Optional Brioi API key (sk-...) for paid generation and balance tools. Public search, pricing, docs and status tools work without a key.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

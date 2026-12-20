@@ -1,0 +1,60 @@
+{
+  "name": "@brioi-ai/mcp",
+  "version": "1.0.0",
+  "description": "Official Brioi Model Context Protocol (MCP) server — live multimodal AI pricing, docs, status, image, video, audio & LLM generation over Remote Streamable HTTP (OAuth 2.1) and Local Stdio.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "brioi-mcp": "./dist/brioi-mcp-stdio.mjs"
+  },
+  "files": [
+    "dist/brioi-mcp-stdio.mjs",
+    "catalog/media-catalog.json",
+    "skills/brioi-mcp/SKILL.md",
+    "public/install.sh",
+    "public/install.ps1",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node src/http-server.mjs",
+    "start:stdio": "node src/cli.mjs",
+    "test": "node --test test/*.test.mjs",
+    "self-test": "node dist/brioi-mcp-stdio.mjs --self-test",
+    "check": "npm run build && npm test && npm run self-test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/brioi-ai/brioi-mcp.git"
+  },
+  "homepage": "https://brioi.com/mcp/",
+  "bugs": {
+    "url": "https://github.com/brioi-ai/brioi-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "brioi",
+    "ai-gateway",
+    "seedance",
+    "nano-banana",
+    "kling",
+    "muse-video",
+    "gpt-image",
+    "claude",
+    "video-generation",
+    "image-generation",
+    "oauth"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
