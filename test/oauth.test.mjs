@@ -104,6 +104,21 @@ test('full OAuth 2.1 DCR -> authorize -> complete -> PKCE token -> refresh -> re
     // Revoke kills token immediately
     store.revokeToken(refreshed.access_token)
     assert.equal(store.resolveAccessToken(refreshed.access_token), null)
+
+    // Denial flow redirects with error=access_denied and consumes tx
+    const denyTx = store.createAuthorizeTx({
+      client_id: client.client_id,
+      redirect_uri: 'http://127.0.0.1:9999/callback',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: 'deny-state-1',
+      scope: 'mcp',
+    })
+    const denied = store.denyTx(denyTx.tx_id)
+    const denyUrl = new URL(denied.redirect_to)
+    assert.equal(denyUrl.searchParams.get('error'), 'access_denied')
+    assert.equal(denyUrl.searchParams.get('state'), 'deny-state-1')
+    assert.throws(() => store.denyTx(denyTx.tx_id))
   } finally {
     store.close()
   }

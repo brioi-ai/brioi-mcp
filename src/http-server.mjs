@@ -80,6 +80,20 @@ function parseBearer(req) {
   return match ? match[1].trim() : ''
 }
 
+function parseBasicClientId(req) {
+  const auth = String(req.headers.authorization || '').trim()
+  const match = /^Basic\s+(.+)$/i.exec(auth)
+  if (!match) return ''
+  try {
+    const decoded = Buffer.from(match[1].trim(), 'base64').toString('utf8')
+    const idx = decoded.indexOf(':')
+    const raw = idx === -1 ? decoded : decoded.slice(0, idx)
+    return decodeURIComponent(raw)
+  } catch {
+    return ''
+  }
+}
+
 export function createBrioiHttpApp({
   publicOrigin = process.env.MCP_PUBLIC_ORIGIN || 'https://mcp.brioi.com',
   consentUrl = process.env.MCP_CONSENT_URL || 'https://vip.brioi.com/oauth/mcp',
@@ -92,6 +106,10 @@ export function createBrioiHttpApp({
 } = {}) {
   const cleanOrigin = publicOrigin.replace(/\/+$/, '')
   const store = new OAuthStore({ dbPath, secret: oauthSecret })
+  const cleanupTimer = setInterval(() => {
+    try { store.cleanupExpired() } catch {}
+  }, 15 * 60 * 1000)
+  cleanupTimer.unref()
 
   const protectedResourceMeta = {
     resource: `${cleanOrigin}/mcp`,
@@ -170,7 +188,7 @@ export function createBrioiHttpApp({
     try {
       // CORS preflight
       if (req.method === 'OPTIONS') {
-        const isConsentApi = path.startsWith('/oauth/tx/') || path === '/oauth/complete'
+        const isConsentApi = path.startsWith('/oauth/tx/') || path === '/oauth/complete' || path === '/oauth/deny'
         res.writeHead(204, getCorsHeaders(req, { restrictToConsentOrigin: isConsentApi, consentOrigin }))
         return res.end()
       }
@@ -274,11 +292,11 @@ export function createBrioiHttpApp({
         return sendJson(res, 200, summary, cors)
       }
 
-      // Consent page completion -> verifies key against vip.brioi.com, encrypts & issues one-time auth code
+      // Consent page completion -> verifies strict Origin + live key against vip.brioi.com, encrypts & issues auth code
       if (path === '/oauth/complete' && req.method === 'POST') {
         const cors = getCorsHeaders(req, { restrictToConsentOrigin: true, consentOrigin })
         const origin = String(req.headers.origin || '')
-        if (origin && origin !== consentOrigin) {
+        if (origin !== consentOrigin) {
           return sendJson(res, 403, { error: 'forbidden_origin' }, cors)
         }
         const body = await readBody(req)
@@ -306,9 +324,22 @@ export function createBrioiHttpApp({
         return sendJson(res, 200, completed, cors)
       }
 
-      // OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
+      // Consent page denial -> redirects client callback with error=access_denied so CLI exits cleanly
+      if (path === '/oauth/deny' && req.method === 'POST') {
+        const cors = getCorsHeaders(req, { restrictToConsentOrigin: true, consentOrigin })
+        const origin = String(req.headers.origin || '')
+        if (origin !== consentOrigin) {
+          return sendJson(res, 403, { error: 'forbidden_origin' }, cors)
+        }
+        const body = await readBody(req)
+        const denied = store.denyTx(body.tx)
+        return sendJson(res, 200, denied, cors)
+      }
+
+      // OAuth 2.1 Token Endpoint (authorization_code + refresh_token, supports body or HTTP Basic client_id)
       if (path === '/oauth/token' && req.method === 'POST') {
         const body = await readBody(req)
+        const clientId = String(body.client_id || parseBasicClientId(req) || '')
         const grantType = String(body.grant_type || '')
         let tokenResponse
         if (grantType === 'authorization_code') {
@@ -316,12 +347,12 @@ export function createBrioiHttpApp({
             code: body.code,
             code_verifier: body.code_verifier,
             redirect_uri: body.redirect_uri,
-            client_id: body.client_id,
+            client_id: clientId,
           })
         } else if (grantType === 'refresh_token') {
           tokenResponse = store.exchangeRefreshToken({
             refresh_token: body.refresh_token,
-            client_id: body.client_id,
+            client_id: clientId,
           })
         } else {
           return sendJson(res, 400, { error: 'unsupported_grant_type', error_description: 'Supported: authorization_code, refresh_token' }, getCorsHeaders(req))

@@ -16,6 +16,7 @@ import {
   submitAndPollImage,
   submitAudioGeneration,
   submitVideoTask,
+  uploadBufferToBrioiMedia,
 } from './brioi-client.mjs'
 import {
   findPricingModel,
@@ -40,7 +41,27 @@ import {
 } from './media-store.mjs'
 
 export const SERVER_NAME = 'brioi-mcp'
-export const SERVER_VERSION = '1.0.0'
+export const SERVER_VERSION = '1.0.1'
+
+function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
+  const header = Buffer.alloc(44)
+  const byteRate = sampleRate * channels * (bitsPerSample / 8)
+  const blockAlign = channels * (bitsPerSample / 8)
+  header.write('RIFF', 0, 'ascii')
+  header.writeUInt32LE(36 + pcmBytes.length, 4)
+  header.write('WAVE', 8, 'ascii')
+  header.write('fmt ', 12, 'ascii')
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20) // PCM
+  header.writeUInt16LE(channels, 22)
+  header.writeUInt32LE(sampleRate, 24)
+  header.writeUInt32LE(byteRate, 28)
+  header.writeUInt16LE(blockAlign, 32)
+  header.writeUInt16LE(bitsPerSample, 34)
+  header.write('data', 36, 'ascii')
+  header.writeUInt32LE(pcmBytes.length, 40)
+  return Buffer.concat([header, pcmBytes])
+}
 
 const SERVER_INSTRUCTIONS = [
   'Brioi MCP connects your assistant to Brioi (https://brioi.com) — one unified balance across flagship video (Seedance 2.6/2.5, Kling 4.5, Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0), image (Nano Banana 3 1K-8K, GPT Image 2.6, Seedream 5.5, Muse Image 2.0), audio (Seed Audio 1.5, Gemini TTS), and LLM models (Claude 5.5, GPT-6.3, Gemini 4, DeepSeek V4, Qwen 4 Max).',
@@ -206,7 +227,7 @@ export function createBrioiMcpServer(options = {}) {
           loadMediaCatalog({ fetchImpl }),
         ])
         const pModel = findPricingModel(pricingData, model)
-        const mSpec = resolveMediaSpec(mediaCatalog, model)
+        const mSpec = resolveMediaSpec(mediaCatalog, model, undefined, pricingData)
         if (!pModel && !mSpec) {
           const suggestions = searchPricingModels(pricingData, { query: model.split(/[-_\s]/)[0], limit: 5 }).models.map((x) => x.id)
           return {
@@ -484,7 +505,7 @@ export function createBrioiMcpServer(options = {}) {
           loadMediaCatalog({ fetchImpl }),
           loadPricing({ fetchImpl }),
         ])
-        const spec = resolveMediaSpec(mediaCatalog, params.model, 'image')
+        const spec = resolveMediaSpec(mediaCatalog, params.model, 'image', pricingData)
         if (!spec) {
           return { isError: true, content: [{ type: 'text', text: `Unknown image model "${params.model}". Call search_models(category="image") first.` }] }
         }
@@ -568,16 +589,32 @@ export function createBrioiMcpServer(options = {}) {
           }
         }
 
-        // Remote HTTP mode: return clean URLs (or compact inline previews only if gateway returned inlineData without URL)
+        // Remote HTTP mode: return clean HTTPS URLs (upload inline bytes via free /v1/media/upload so 2K/4K/8K never drops or bloats chat context!)
         const urls = []
         const inlineBlocks = []
-        for (const item of allItems) {
+        for (let idx = 0; idx < allItems.length; idx++) {
+          const item = allItems[idx]
           if (item.kind === 'url' && item.url) {
             urls.push(item.url)
           } else if (item.kind === 'inline' && item.data) {
-            // Avoid stuffing multi-MB base64 into chat context; include only if compact (< 1.2MB base64)
-            if (item.data.length <= 1_600_000) {
-              inlineBlocks.push({ type: 'image', mimeType: item.mimeType || 'image/png', data: item.data })
+            const bytes = Buffer.from(item.data, 'base64')
+            const mime = item.mimeType || 'image/png'
+            const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'png'
+            try {
+              const hosted = await uploadBufferToBrioiMedia(bytes, {
+                mimeType: mime,
+                filename: `${spec.id}-${idx + 1}.${ext}`,
+                apiKey,
+                baseUrl: resolveBaseUrl(),
+                fetchImpl,
+                signal: extra?.signal,
+              })
+              urls.push(hosted.url)
+            } catch {
+              // Fallback to inline only if upload failed and image is reasonably compact
+              if (item.data.length <= 1_600_000) {
+                inlineBlocks.push({ type: 'image', mimeType: mime, data: item.data })
+              }
             }
           }
         }
@@ -663,7 +700,7 @@ export function createBrioiMcpServer(options = {}) {
           loadMediaCatalog({ fetchImpl }),
           loadPricing({ fetchImpl }),
         ])
-        const spec = resolveMediaSpec(mediaCatalog, params.model, 'video')
+        const spec = resolveMediaSpec(mediaCatalog, params.model, 'video', pricingData)
         if (!spec) {
           return { isError: true, content: [{ type: 'text', text: `Unknown video model "${params.model}". Call search_models(category="video") first.` }] }
         }
@@ -792,12 +829,39 @@ export function createBrioiMcpServer(options = {}) {
 
         const urls = []
         const savedPaths = []
-        for (const item of res.items) {
+        for (let idx = 0; idx < res.items.length; idx++) {
+          const item = res.items[idx]
           if (item.kind === 'audio_url' && item.url) {
             urls.push(item.url)
-          } else if (item.kind === 'inline_audio' && item.data && isStdio) {
-            const saved = await saveAudioBytes(Buffer.from(item.data, 'base64'), { mimeHint: item.mimeType })
-            savedPaths.push(saved.path)
+          } else if (item.kind === 'inline_audio' && item.data) {
+            let bytes = Buffer.from(item.data, 'base64')
+            let mime = String(item.mimeType || 'audio/wav').toLowerCase()
+            if (mime.includes('l16') || mime.includes('pcm')) {
+              const rateMatch = /rate=(\d+)/i.exec(mime)
+              const rate = rateMatch ? Number(rateMatch[1]) : 24000
+              bytes = wrapPcmAsWav(bytes, rate)
+              mime = 'audio/wav'
+            }
+            if (isStdio) {
+              const saved = await saveAudioBytes(bytes, { mimeHint: mime })
+              savedPaths.push(saved.path)
+            } else {
+              const cleanMime = mime.split(';')[0].trim() || 'audio/wav'
+              const ext = cleanMime === 'audio/mpeg' ? 'mp3' : cleanMime === 'audio/ogg' ? 'ogg' : 'wav'
+              try {
+                const hosted = await uploadBufferToBrioiMedia(bytes, {
+                  mimeType: cleanMime,
+                  filename: `tts-${idx + 1}.${ext}`,
+                  apiKey,
+                  baseUrl: resolveBaseUrl(),
+                  fetchImpl,
+                  signal: extra?.signal,
+                })
+                urls.push(hosted.url)
+              } catch {
+                // Keep graceful note fallback below if upload is rejected
+              }
+            }
           }
         }
         return {
@@ -808,8 +872,8 @@ export function createBrioiMcpServer(options = {}) {
               model: res.model,
               urls,
               savedPaths: savedPaths.length ? savedPaths : undefined,
-              inlineAudioBytes: !isStdio && res.items[0]?.data ? Math.round((res.items[0].data.length * 3) / 4) : undefined,
-              note: !isStdio && urls.length === 0 ? 'Gemini TTS returned inline audio bytes; for direct downloadable HTTPS audio URLs use seed-audio-1.5 or local @brioi-ai/mcp stdio mode.' : undefined,
+              inlineAudioBytes: !isStdio && urls.length === 0 && res.items[0]?.data ? Math.round((res.items[0].data.length * 3) / 4) : undefined,
+              note: !isStdio && urls.length === 0 ? 'Gemini TTS returned inline audio bytes that could not be hosted; for direct downloadable HTTPS audio URLs use seed-audio-1.5 or local stdio mode.' : undefined,
               estimate,
             }),
           }],
@@ -909,9 +973,32 @@ export function createBrioiMcpServer(options = {}) {
         }
 
         // Completed!
-        const urls = result.items.map((i) => i.url).filter(Boolean)
-        const viewerUrls = urls.map((u) => buildMediaViewUrl(u, mediaCatalog.mediaViewBaseUrl)).filter(Boolean)
+        const urls = []
         const savedPaths = []
+        for (let idx = 0; idx < result.items.length; idx++) {
+          const item = result.items[idx]
+          if (item.url) {
+            urls.push(item.url)
+          } else if (!isStdio && item.kind === 'inline' && item.data) {
+            const bytes = Buffer.from(item.data, 'base64')
+            const mime = item.mimeType || 'image/png'
+            const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'png'
+            try {
+              const hosted = await uploadBufferToBrioiMedia(bytes, {
+                mimeType: mime,
+                filename: `task-${idx + 1}.${ext}`,
+                apiKey,
+                baseUrl: resolveBaseUrl(),
+                fetchImpl,
+                signal: extra?.signal,
+              })
+              urls.push(hosted.url)
+            } catch {
+              // Ignore failed inline upload fallback
+            }
+          }
+        }
+        const viewerUrls = urls.map((u) => buildMediaViewUrl(u, mediaCatalog.mediaViewBaseUrl)).filter(Boolean)
 
         if (isStdio) {
           for (const item of result.items) {

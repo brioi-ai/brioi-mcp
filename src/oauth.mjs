@@ -151,6 +151,12 @@ export class OAuthStore {
     this.db.prepare('DELETE FROM oauth_tx WHERE expires_at < ?').run(t - 60)
     this.db.prepare('DELETE FROM oauth_codes WHERE expires_at < ?').run(t - 60)
     this.db.prepare('DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR revoked = 1').run(t - 86400)
+    // Prune unused DCR clients older than 30 days
+    this.db.prepare(`
+      DELETE FROM oauth_clients
+      WHERE created_at < ?
+        AND client_id NOT IN (SELECT DISTINCT client_id FROM oauth_tokens WHERE revoked = 0)
+    `).run(t - 30 * 86400)
   }
 
   registerClient({ client_name, redirect_uris, token_endpoint_auth_method = 'none' }) {
@@ -280,6 +286,19 @@ export class OAuthStore {
 
     const target = new URL(row.redirect_uri)
     target.searchParams.set('code', code)
+    if (row.state) target.searchParams.set('state', row.state)
+    return { redirect_to: target.toString() }
+  }
+
+  denyTx(txId) {
+    const row = this.db.prepare('SELECT * FROM oauth_tx WHERE tx_id = ?').get(String(txId || ''))
+    if (!row || row.consumed || row.expires_at < nowSec()) {
+      throw Object.assign(new Error('Authorization session expired or already used.'), { code: 'invalid_grant', status: 400 })
+    }
+    this.db.prepare('UPDATE oauth_tx SET consumed = 1 WHERE tx_id = ?').run(row.tx_id)
+    const target = new URL(row.redirect_uri)
+    target.searchParams.set('error', 'access_denied')
+    target.searchParams.set('error_description', 'User cancelled Brioi authorization')
     if (row.state) target.searchParams.set('state', row.state)
     return { redirect_to: target.toString() }
   }

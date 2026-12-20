@@ -88,7 +88,11 @@ export async function loadMediaCatalog({
     skipRemote,
     fallback: bundledMediaCatalog,
   })
-  return loaded && Array.isArray(loaded.models) ? loaded : bundledMediaCatalog
+  if (!loaded || !Array.isArray(loaded.models)) return bundledMediaCatalog
+  const seen = new Set(loaded.models.map((m) => String(m?.id || '').toLowerCase()))
+  const extraBundled = (bundledMediaCatalog.models || []).filter((m) => !seen.has(String(m?.id || '').toLowerCase()))
+  if (extraBundled.length === 0) return loaded
+  return { ...loaded, models: [...loaded.models, ...extraBundled] }
 }
 
 export async function loadDocsIndex(lang = 'zh', {
@@ -218,17 +222,51 @@ export function searchPricingModels(pricingData, { query = '', category = 'all',
   }
 }
 
-export function resolveMediaSpec(mediaCatalog, modelInput, kind) {
+export function resolveMediaSpec(mediaCatalog, modelInput, kind, pricingData = null) {
   const list = (mediaCatalog?.models || []).filter((m) => !kind || m.kind === kind)
   const raw = String(modelInput || '').trim()
   if (!raw) {
     const defaultId = kind === 'video' ? mediaCatalog?.defaultVideoModel : mediaCatalog?.defaultImageModel
     return list.find((m) => m.id === defaultId) || list[0] || null
   }
+
+  // 1. Exact ID match in media-catalog.json always wins
   const exact = list.find((m) => m.id.toLowerCase() === raw.toLowerCase())
   if (exact) return exact
 
-  // Map friendly alias seedance-2-6 / seedance-2-6-flash to volcengine canonical id if catalog uses it
+  // 2. Day-0 dynamic synthesis from live pricing/data.json (prevents "Unknown model" when new models launch)
+  if (pricingData && Array.isArray(pricingData.models)) {
+    const pExact = pricingData.models.find((m) => String(m.id || '').toLowerCase() === raw.toLowerCase())
+    if (pExact) {
+      const protos = Array.isArray(pExact.supportedProtocols) ? pExact.supportedProtocols : []
+      if ((!kind || kind === 'video') && pExact.category === 'video' && protos.includes('openai-video')) {
+        return {
+          id: pExact.id,
+          kind: 'video',
+          protocol: 'video_v1_ref',
+          title: pExact.name || pExact.id,
+          defaultResolution: '720p',
+          defaultAspectRatio: '16:9',
+          defaultDuration: 5,
+          minDuration: 2,
+          maxDuration: 60,
+          highCostResolutions: ['4k', '2k'],
+        }
+      }
+      if ((!kind || kind === 'image') && pExact.category === 'image' && protos.includes('image-generation')) {
+        return {
+          id: pExact.id,
+          kind: 'image',
+          protocol: 'openai_async_image',
+          title: pExact.name || pExact.id,
+          defaultSize: 'auto',
+          highCostSizes: ['8K'],
+        }
+      }
+    }
+  }
+
+  // 3. Exact normalized ID, title, or explicit alias match in media-catalog.json (never fuzzy substring across different billing models!)
   const norm = normalizeToken(raw)
   for (const m of list) {
     if (normalizeToken(m.id) === norm || normalizeToken(m.title) === norm) return m
@@ -236,9 +274,7 @@ export function resolveMediaSpec(mediaCatalog, modelInput, kind) {
       if (normalizeToken(alias) === norm) return m
     }
   }
-  // Substring fallback (e.g., "seedance-2-6" -> "doubao-seedance-2-6-261215")
-  const sub = list.find((m) => normalizeToken(m.id).includes(norm) || norm.includes(normalizeToken(m.id)))
-  return sub || null
+  return null
 }
 
 export function searchDocsEntries(entries, query, { limit = 8 } = {}) {

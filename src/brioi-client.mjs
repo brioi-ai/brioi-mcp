@@ -1,7 +1,62 @@
+import { lookup } from 'node:dns/promises'
 import { existsSync, readFileSync } from 'node:fs'
+import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { detectMimeFromBuffer, readLocalMediaFile } from './media-store.mjs'
+
+const MAX_REMOTE_DOWNLOAD_BYTES = 25 * 1024 * 1024 // 25 MiB cap for SSRF-guarded downloads
+
+function isPrivateIpAddress(ip) {
+  const s = String(ip || '').trim().toLowerCase()
+  if (!s) return true
+  if (s.startsWith('::ffff:')) return isPrivateIpAddress(s.slice(7))
+  if (isIP(s) === 4) {
+    const parts = s.split('.').map(Number)
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+    const [a, b] = parts
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
+    if (a >= 224) return true // multicast / reserved
+    return false
+  }
+  if (isIP(s) === 6) {
+    if (s === '::' || s === '::1') return true
+    if (s.startsWith('fc') || s.startsWith('fd')) return true // ULA
+    if (s.startsWith('fe8') || s.startsWith('fe9') || s.startsWith('fea') || s.startsWith('feb')) return true // link-local
+    if (s.startsWith('ff')) return true // multicast
+    return false
+  }
+  return true
+}
+
+export async function assertSafeRemoteUrl(rawUrl) {
+  const parsed = new URL(String(rawUrl || '').trim())
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only public HTTPS URLs are allowed in remote mode')
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error(`Blocked non-public host: ${host}`)
+  }
+  if (isIP(host)) {
+    if (isPrivateIpAddress(host)) throw new Error('Blocked private or loopback IP address')
+    return parsed
+  }
+  const records = await lookup(host, { all: true })
+  if (!records || records.length === 0) {
+    throw new Error(`Could not resolve host: ${host}`)
+  }
+  for (const rec of records) {
+    if (isPrivateIpAddress(rec.address)) {
+      throw new Error('Blocked URL resolving to private or loopback address')
+    }
+  }
+  return parsed
+}
 
 export const DEFAULT_BASE_URL = 'https://vip.brioi.com'
 const MEDIA_VIEW_ALLOWED_HOSTS = new Set(['dl.brioi.com', 'media.brioi.com'])
@@ -102,12 +157,12 @@ async function parseJsonResponse(res, contextLabel) {
   if (!res.ok) {
     const msg = parsed?.error?.message || parsed?.message || parsed?.fail_reason || text
     if (res.status === 401) {
-      const err = new Error(`Brioi API key invalid, expired, or revoked (HTTP 401): ${sanitizeErrorText(msg)}`)
+      const err = new Error(`Brioi API key invalid, expired, or revoked (HTTP 401): ${sanitizeErrorText(msg)}. Reconnect via OAuth or manage keys at https://vip.brioi.com/keys`)
       err.status = 401
       throw err
     }
     if (res.status === 403) {
-      const err = new Error(`Insufficient balance or key group lacks access to this model (HTTP 403): ${sanitizeErrorText(msg)}`)
+      const err = new Error(`Insufficient balance or key group lacks access to this model (HTTP 403): ${sanitizeErrorText(msg)}. Top up at https://vip.brioi.com/wallet or check key group at https://vip.brioi.com/keys`)
       err.status = 403
       throw err
     }
@@ -171,8 +226,19 @@ export async function fetchTokenUsage({
     keysManageUrl: 'https://vip.brioi.com/keys',
   }
   if (data?.user_quota !== undefined && data?.user_quota !== null) {
-    out.accountBalanceUsd = toUsd(data.user_quota)
-    out.accountBalanceCny = toCny(data.user_quota)
+    if (typeof data.user_quota === 'object') {
+      if (data.user_quota.total_available !== undefined) {
+        out.accountBalanceUsd = toUsd(data.user_quota.total_available)
+        out.accountBalanceCny = toCny(data.user_quota.total_available)
+      }
+      if (data.user_quota.total_used !== undefined) {
+        out.accountUsedUsd = toUsd(data.user_quota.total_used)
+        out.accountUsedCny = toCny(data.user_quota.total_used)
+      }
+    } else {
+      out.accountBalanceUsd = toUsd(data.user_quota)
+      out.accountBalanceCny = toCny(data.user_quota)
+    }
   }
   return out
 }
@@ -253,36 +319,88 @@ export async function uploadLocalMediaFile(filePath, {
   }
 }
 
+export async function uploadBufferToBrioiMedia(bytes, {
+  mimeType = 'image/png',
+  filename = 'generated.png',
+  apiKey,
+  baseUrl = getBaseUrl(),
+  fetchImpl = fetch,
+  signal,
+}) {
+  const presigned = await prepareMediaUpload({
+    contentType: mimeType,
+    size: bytes.length,
+    filename,
+    apiKey,
+    baseUrl,
+    fetchImpl,
+    signal,
+  })
+  const putHeaders = { ...(presigned.uploadHeaders || {}) }
+  if (!Object.keys(putHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+    putHeaders['Content-Type'] = presigned.contentType || mimeType
+  }
+  const putRes = await fetchImpl(presigned.uploadUrl, {
+    method: presigned.uploadMethod,
+    headers: putHeaders,
+    body: bytes,
+    signal: signal || AbortSignal.timeout(45_000),
+  })
+  if (!putRes.ok) {
+    const errText = await putRes.text().catch(() => '')
+    throw new Error(`Upload generated media failed (HTTP ${putRes.status}): ${sanitizeErrorText(errText)}`)
+  }
+  return {
+    url: presigned.publicUrl,
+    mimeType: presigned.contentType || mimeType,
+    expiresInSeconds: presigned.expiresInSeconds,
+  }
+}
+
 export async function downloadMediaUrl(rawUrl, {
   apiKey,
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
   timeoutMs = 120_000,
+  enforcePublicHttps = false,
   signal,
 } = {}) {
-  const target = new URL(rawUrl)
+  const target = enforcePublicHttps ? await assertSafeRemoteUrl(rawUrl) : new URL(rawUrl)
   if (target.protocol !== 'https:' && target.protocol !== 'http:') {
     throw new Error(`Unsupported download protocol: ${target.protocol}`)
   }
   const headers = {}
-  try {
-    const gatewayOrigin = new URL(baseUrl).origin
-    if (apiKey && target.origin === gatewayOrigin) {
-      Object.assign(headers, getGatewayHeaders(apiKey))
+  if (!enforcePublicHttps) {
+    try {
+      const gatewayOrigin = new URL(baseUrl).origin
+      if (apiKey && target.origin === gatewayOrigin) {
+        Object.assign(headers, getGatewayHeaders(apiKey))
+      }
+    } catch {
+      // Ignore malformed baseUrl
     }
-  } catch {
-    // Ignore malformed baseUrl
   }
-  const res = await fetchImpl(rawUrl, {
+  const res = await fetchImpl(target.toString(), {
     method: 'GET',
     headers,
+    redirect: enforcePublicHttps ? 'manual' : 'follow',
     signal: signal || AbortSignal.timeout(timeoutMs),
   })
+  if (enforcePublicHttps && res.status >= 300 && res.status < 400) {
+    throw new Error('Redirects are not allowed for remote reference URLs; pass the direct HTTPS image URL')
+  }
   if (!res.ok) {
     const errText = await res.text().catch(() => '')
     throw new Error(`Media download failed (HTTP ${res.status}): ${sanitizeErrorText(errText)}`)
   }
+  const cl = Number(res.headers.get('content-length') || 0)
+  if (enforcePublicHttps && cl > MAX_REMOTE_DOWNLOAD_BYTES) {
+    throw new Error('Remote reference file exceeds 25 MiB limit')
+  }
   const bytes = Buffer.from(await res.arrayBuffer())
+  if (enforcePublicHttps && bytes.length > MAX_REMOTE_DOWNLOAD_BYTES) {
+    throw new Error('Remote reference file exceeds 25 MiB limit')
+  }
   const contentType = res.headers.get('content-type') || ''
   return { bytes, contentType }
 }
@@ -539,7 +657,7 @@ export async function submitAndPollImage(spec, params, {
   const sourcePaths = Array.isArray(params.source_paths) ? params.source_paths : []
   const sourceUrls = Array.isArray(params.source_urls) ? params.source_urls : []
   if (sourcePaths.length > 0 && !allowLocalFiles) {
-    throw new Error('Remote MCP server cannot read local file paths directly. First call prepare_upload to get a free presigned PUT upload URL, upload your file, and pass the resulting HTTPS url in source_urls (or use local @brioi-ai/mcp stdio mode).')
+    throw new Error('Remote MCP server cannot read local file paths directly. First call prepare_upload to get a free presigned PUT upload URL, upload your file, and pass the resulting HTTPS url in source_urls (or use local brioi-mcp-stdio.mjs from https://github.com/brioi-ai/brioi-mcp/releases).')
   }
 
   const sizeUpper = String(params.size || spec.defaultSize || '1K').toUpperCase()
@@ -558,7 +676,7 @@ export async function submitAndPollImage(spec, params, {
     if (mustInlineForGemini && refUrls.length > 0) {
       const converted = refUrls.splice(0, refUrls.length)
       for (const u of converted) {
-        const dl = await downloadMediaUrl(u, { apiKey, baseUrl, fetchImpl, signal })
+        const dl = await downloadMediaUrl(u, { apiKey, baseUrl, fetchImpl, enforcePublicHttps: !allowLocalFiles, signal })
         const mime = detectMimeFromBuffer(dl.bytes) || dl.contentType.split(';')[0].trim() || 'image/png'
         inlineRefs.push({ mimeType: mime, base64: dl.bytes.toString('base64') })
       }

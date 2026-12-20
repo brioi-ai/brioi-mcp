@@ -4,6 +4,7 @@ Official Model Context Protocol (MCP) server for **[Brioi](https://brioi.com)** 
 
 <p>
   <a href="https://claude.ai/customize/connectors?modal=add-custom-connector&amp;connectorName=Brioi&amp;connectorUrl=https%3A%2F%2Fmcp.brioi.com%2Fmcp"><img src="https://img.shields.io/badge/Add%20to%20Claude-D97757?style=for-the-badge&amp;logo=claude&amp;logoColor=white" alt="Add to Claude" height="28"/></a>
+  <a href="https://registry.modelcontextprotocol.io/v0/servers?search=com.brioi"><img src="https://img.shields.io/badge/MCP%20Registry-com.brioi%2Fmcp-03A10E?style=for-the-badge" alt="Official MCP Registry" height="28"/></a>
   <a href="https://brioi.com/mcp/"><img src="https://img.shields.io/badge/Setup%20Guide-111111?style=for-the-badge" alt="Setup Guide" height="28"/></a>
   <a href="https://brioi.com/en/pricing/"><img src="https://img.shields.io/badge/Live%20Pricing-E1A34A?style=for-the-badge&amp;logoColor=111111" alt="Live Pricing" height="28"/></a>
 </p>
@@ -53,12 +54,22 @@ Add a Custom Connector with Remote Server URL **`https://mcp.brioi.com/mcp`** an
 
 ### Local Stdio Mode (Automatic Local File Upload & Download to `~/Downloads/BrioiMedia`)
 
+Download the zero-dependency single-file release bundle (`Node >= 20`):
+
+```bash
+mkdir -p ~/.brioi
+curl -fsSL https://github.com/brioi-ai/brioi-mcp/releases/latest/download/brioi-mcp-stdio.mjs -o ~/.brioi/brioi-mcp-stdio.mjs
+node ~/.brioi/brioi-mcp-stdio.mjs --self-test
+```
+
+Then register it in your MCP client config (replace `/Users/you` with your actual home directory path):
+
 ```json
 {
   "mcpServers": {
     "brioi": {
-      "command": "npx",
-      "args": ["-y", "@brioi-ai/mcp@latest"],
+      "command": "node",
+      "args": ["/Users/you/.brioi/brioi-mcp-stdio.mjs"],
       "env": {
         "BRIOI_API_KEY": "sk-your-brioi-key"
       }

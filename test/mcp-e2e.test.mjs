@@ -5,7 +5,8 @@ import { resetAllCaches } from '../src/catalog.mjs'
 import { createBrioiHttpApp } from '../src/http-server.mjs'
 
 function makeMockFetch() {
-  return async (url) => {
+  let uploadCount = 0
+  return async (url, init) => {
     const s = String(url)
     if (s.includes('/pricing/data.json')) {
       return new Response(JSON.stringify({
@@ -65,7 +66,7 @@ function makeMockFetch() {
           total_available: 4_500_000,
           unlimited_quota: false,
           expires_at: 0,
-          user_quota: 25_000_000,
+          user_quota: { total_available: 25_000_000, total_used: 1_000_000 },
         },
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
@@ -73,15 +74,32 @@ function makeMockFetch() {
       return new Response(JSON.stringify({ data: [{ id: 'seedance-2-6' }, { id: 'nano-banana-3' }] }), { status: 200 })
     }
     if (s.includes('/v1/media/upload')) {
+      uploadCount += 1
       return new Response(JSON.stringify({
         data: {
-          upload_url: 'https://up.brioi.com/presigned-put',
+          upload_url: `https://up.brioi.com/presigned-put-${uploadCount}`,
           upload_method: 'PUT',
-          upload_headers: { 'Content-Type': 'image/png' },
-          url: 'https://media.brioi.com/tmp/test.png',
+          upload_headers: { 'Content-Type': 'application/octet-stream' },
+          url: `https://media.brioi.com/tmp/upload-${uploadCount}.bin`,
           expires_in: 72000,
         },
       }), { status: 200 })
+    }
+    if (s.startsWith('https://up.brioi.com/presigned-put-')) {
+      assert.equal(init?.method, 'PUT')
+      return new Response('', { status: 200 })
+    }
+    if (s.includes('/v1beta/models/nano-banana-3:generateContent')) {
+      const fakeBigPng = Buffer.alloc(1024, 0x89).toString('base64')
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/png', data: fakeBigPng } }] } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (s.includes('/v1beta/models/gemini-3.8-flash-tts:generateContent')) {
+      const fakePcm = Buffer.alloc(480, 0).toString('base64')
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: fakePcm } }] } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
     return new Response('not found', { status: 404 })
   }
@@ -164,6 +182,14 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
     const tx = consentLoc.searchParams.get('tx')
     assert.ok(tx)
 
+    // Strict Origin enforcement on /oauth/complete (empty Origin & foreign Origin must be 403)
+    const noOriginResp = await fetch(`${origin}/oauth/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tx, api_key: 'sk-verified-live-token-abc123' }),
+    })
+    assert.equal(noOriginResp.status, 403)
+
     const completeResp = await fetch(`${origin}/oauth/complete`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: 'https://vip.brioi.com' },
@@ -171,18 +197,43 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
     }).then((r) => r.json())
     const code = new URL(completeResp.redirect_to).searchParams.get('code')
 
+    // Token exchange supports HTTP Basic Auth client_id (RFC 6749 client_secret_basic style)
+    const basicAuth = Buffer.from(`${dcr.client_id}:`).toString('base64')
     const tokenResp = await fetch(`${origin}/oauth/token`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Authorization: `Basic ${basicAuth}`,
+      },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
         code,
         code_verifier: verifier,
         redirect_uri: 'http://127.0.0.1:4321/cb',
-        client_id: dcr.client_id,
       }),
     }).then((r) => r.json())
     assert.ok(tokenResp.access_token.startsWith('brioi_at_'))
+
+    // 4b. Consent Cancel /oauth/deny flow returns error=access_denied
+    const denyAuth = await fetch(
+      `${origin}/oauth/authorize?client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4321/cb')}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&state=cancel-s1`,
+      { redirect: 'manual' },
+    )
+    const denyTxId = new URL(denyAuth.headers.get('location')).searchParams.get('tx')
+    const denyNoOrigin = await fetch(`${origin}/oauth/deny`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tx: denyTxId }),
+    })
+    assert.equal(denyNoOrigin.status, 403)
+    const denyOk = await fetch(`${origin}/oauth/deny`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://vip.brioi.com' },
+      body: JSON.stringify({ tx: denyTxId }),
+    }).then((r) => r.json())
+    const denyTarget = new URL(denyOk.redirect_to)
+    assert.equal(denyTarget.searchParams.get('error'), 'access_denied')
+    assert.equal(denyTarget.searchParams.get('state'), 'cancel-s1')
 
     // 5. Authenticated /mcp exposes all 13 tools and executes get_balance + dry_run + prepare_upload
     const authHeaders = { Authorization: `Bearer ${tokenResp.access_token}` }
@@ -194,6 +245,7 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
     const balObj = JSON.parse(bal.json.result.content[0].text)
     assert.equal(balObj.tokenRemainingUsd, 9)
     assert.equal(balObj.accountBalanceUsd, 50)
+    assert.equal(balObj.accountUsedUsd, 2)
 
     const dry = await rpc(`${origin}/mcp`, 'tools/call', {
       name: 'generate_video',
@@ -201,7 +253,45 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
     }, authHeaders)
     const dryObj = JSON.parse(dry.json.result.content[0].text)
     assert.equal(dryObj.dryRun, true)
+    assert.equal(dryObj.model, 'seedance-2-6')
+    assert.equal(dryObj.protocol, 'video_v1_ref')
     assert.equal(dryObj.charged, false)
+
+    // 5b. Remote inline image (nano-banana-3) is auto-uploaded to media.brioi.com HTTPS URL
+    const imgRes = await rpc(`${origin}/mcp`, 'tools/call', {
+      name: 'generate_image',
+      arguments: { prompt: 'ceramic mug', model: 'nano-banana-3', size: '2K' },
+    }, authHeaders)
+    const imgText = imgRes.json.result.content[0].text
+    const imgStruct = imgRes.json.result.structuredContent
+    assert.equal(imgStruct.status, 'completed')
+    assert.equal(imgStruct.urls.length, 1)
+    assert.match(imgStruct.urls[0], /^https:\/\/media\.brioi\.com\/tmp\/upload-/)
+    assert.match(imgText, /Direct URL: https:\/\/media\.brioi\.com\/tmp\/upload-/)
+
+    // 5b2. Remote 8K reference URL SSRF attempt is blocked before outbound fetch
+    const ssrfRes = await rpc(`${origin}/mcp`, 'tools/call', {
+      name: 'generate_image',
+      arguments: {
+        prompt: 'edit test',
+        model: 'nano-banana-3',
+        size: '8K',
+        source_urls: ['http://127.0.0.1:18120/healthz'],
+        confirm_high_cost: true,
+      },
+    }, authHeaders)
+    assert.equal(ssrfRes.json.result.isError, true)
+    assert.match(ssrfRes.json.result.content[0].text, /Only public HTTPS URLs/)
+
+    // 5c. Remote inline Gemini TTS audio (PCM L16) wraps WAV and uploads to media.brioi.com HTTPS URL
+    const ttsRes = await rpc(`${origin}/mcp`, 'tools/call', {
+      name: 'generate_audio',
+      arguments: { prompt: 'Hello Brioi', model: 'gemini-3.8-flash-tts', voice: 'Kore' },
+    }, authHeaders)
+    const ttsObj = JSON.parse(ttsRes.json.result.content[0].text)
+    assert.equal(ttsObj.status, 'completed')
+    assert.equal(ttsObj.urls.length, 1)
+    assert.match(ttsObj.urls[0], /^https:\/\/media\.brioi\.com\/tmp\/upload-/)
 
     // 6. Direct Bearer sk- passthrough also works
     const directUp = await rpc(`${origin}/mcp`, 'tools/call', {
@@ -209,7 +299,7 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
       arguments: { content_type: 'image/png', size: 12345, filename: 'ref.png' },
     }, { Authorization: 'Bearer sk-direct-api-key-test' })
     const upObj = JSON.parse(directUp.json.result.content[0].text)
-    assert.equal(upObj.publicUrl, 'https://media.brioi.com/tmp/test.png')
+    assert.match(upObj.publicUrl, /^https:\/\/media\.brioi\.com\/tmp\/upload-/)
   } finally {
     server.close()
     store.close()
