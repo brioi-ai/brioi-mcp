@@ -8,7 +8,7 @@ Official Model Context Protocol (MCP) server for **[Brioi](https://brioi.com)** 
   <a href="https://brioi.com/en/pricing/"><img src="https://img.shields.io/badge/Live%20Pricing-E1A34A?style=for-the-badge&amp;logoColor=111111" alt="Live Pricing" height="28"/></a>
 </p>
 
-<!-- mcp-name: io.github.brioi-ai/brioi-mcp -->
+<!-- mcp-name: com.brioi/mcp -->
 
 ## Two Hosted Endpoints (Zero Install)
 
