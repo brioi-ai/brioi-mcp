@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "brioi-mcp": "./dist/brioi-mcp-stdio.mjs"
+    "brioi-mcp": "dist/brioi-mcp-stdio.mjs"
   },
   "files": [
     "dist/brioi-mcp-stdio.mjs",
@@ -29,7 +29,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/brioi-ai/brioi-mcp.git"
+    "url": "git+https://github.com/brioi-ai/brioi-mcp.git"
   },
   "homepage": "https://brioi.com/mcp/",
   "bugs": {
