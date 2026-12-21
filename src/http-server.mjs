@@ -8,6 +8,7 @@ import { fetchTokenUsage, getBaseUrl, sanitizeErrorText } from './brioi-client.m
 import { OAuthStore } from './oauth.mjs'
 import { createBrioiMcpServer, SERVER_VERSION } from './server.mjs'
 import { SyncJobManager } from './sync-jobs.mjs'
+import { McpTelemetry } from './telemetry.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = join(__dirname, '..', 'public')
@@ -110,9 +111,13 @@ export function createBrioiHttpApp({
 } = {}) {
   const cleanOrigin = publicOrigin.replace(/\/+$/, '')
   const store = new OAuthStore({ dbPath, secret: oauthSecret })
-  const syncJobs = new SyncJobManager(store.db)
+  const telemetry = new McpTelemetry(store.db)
+  const syncJobs = new SyncJobManager(store.db, {
+    onEvent: (ev) => telemetry.record({ ...ev, endpoint: '/mcp' }),
+  })
   const rawClose = store.close.bind(store)
   store.close = () => {
+    telemetry.close()
     syncJobs.close()
     rawClose()
   }
@@ -120,6 +125,7 @@ export function createBrioiHttpApp({
     try {
       store.cleanupExpired()
       syncJobs.cleanupExpired()
+      telemetry.cleanupExpired()
     } catch {}
   }, 15 * 60 * 1000)
   cleanupTimer.unref()
@@ -199,6 +205,81 @@ export function createBrioiHttpApp({
           inFlight.delete(key)
           if (!res.writableEnded) controller.abort()
         })
+      }
+    }
+
+    const endpointPath = mode === 'public' ? '/public' : '/mcp'
+    const isToolCall = parsedBody?.jsonrpc === '2.0' && parsedBody?.method === 'tools/call'
+    const toolName = isToolCall ? String(parsedBody?.params?.name || '') : ''
+    const toolModel = isToolCall ? String(parsedBody?.params?.arguments?.model || '') : ''
+    const clientUa = String(req.headers['user-agent'] || '')
+    const callStartedMs = Date.now()
+    if (isToolCall && toolName) {
+      const chunks = []
+      let capturedBytes = 0
+      const origWrite = res.write.bind(res)
+      const origEnd = res.end.bind(res)
+      const capture = (chunk, encoding) => {
+        if (!chunk || capturedBytes >= 65536) return
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : chunk instanceof Uint8Array
+            ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+            : Buffer.from(String(chunk), typeof encoding === 'string' ? encoding : 'utf8')
+        const slice = buf.subarray(0, Math.max(0, 65536 - capturedBytes))
+        chunks.push(slice)
+        capturedBytes += slice.length
+      }
+      res.write = (chunk, encoding, cb) => {
+        capture(chunk, encoding)
+        return origWrite(chunk, encoding, cb)
+      }
+      res.end = (chunk, encoding, cb) => {
+        if (chunk && typeof chunk !== 'function') capture(chunk, encoding)
+        try {
+          const text = Buffer.concat(chunks).toString('utf8')
+          const rpc = text ? JSON.parse(text) : null
+          const sc = rpc?.result?.structuredContent
+          const pending = Array.isArray(sc?.pendingTaskIds) ? sc.pendingTaskIds : []
+          const isErr = Boolean(rpc?.error || rpc?.result?.isError || res.statusCode >= 400)
+          const status = isErr ? 'error' : (sc?.status === 'pending' || pending.length > 0 ? 'pending' : 'ok')
+          const modelOut = String(sc?.model || toolModel || '')
+          const dur = Date.now() - callStartedMs
+          telemetry.record({
+            eventType: 'tool_call',
+            endpoint: endpointPath,
+            toolName,
+            model: modelOut,
+            status,
+            apiKey,
+            clientUa,
+            durationMs: dur,
+          })
+          if (pending.some((id) => String(id).startsWith('mcp_sync:'))) {
+            telemetry.record({
+              eventType: 'sync_handoff',
+              endpoint: endpointPath,
+              toolName,
+              model: modelOut,
+              status: 'pending',
+              apiKey,
+              clientUa,
+              durationMs: dur,
+            })
+          }
+        } catch {
+          telemetry.record({
+            eventType: 'tool_call',
+            endpoint: endpointPath,
+            toolName,
+            model: toolModel,
+            status: res.statusCode >= 400 ? 'error' : 'ok',
+            apiKey,
+            clientUa,
+            durationMs: Date.now() - callStartedMs,
+          })
+        }
+        return origEnd(chunk, encoding, cb)
       }
     }
 
@@ -322,6 +403,7 @@ export function createBrioiHttpApp({
         })
         const target = new URL(consentUrl)
         target.searchParams.set('tx', tx.tx_id)
+        telemetry.record({ eventType: 'oauth_authorize', endpoint: '/oauth/authorize', clientUa: req.headers['user-agent'] })
         res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' })
         return res.end()
       }
@@ -366,6 +448,7 @@ export function createBrioiHttpApp({
           username: body.username || '',
           token_expires_at: body.expires_at ? Number(body.expires_at) : null,
         })
+        telemetry.record({ eventType: 'oauth_complete', endpoint: '/oauth/complete', apiKey, clientUa: req.headers['user-agent'] })
         return sendJson(res, 200, completed, cors)
       }
 
@@ -378,6 +461,7 @@ export function createBrioiHttpApp({
         }
         const body = await readBody(req)
         const denied = store.denyTx(body.tx)
+        telemetry.record({ eventType: 'oauth_deny', endpoint: '/oauth/deny', status: 'denied', clientUa: req.headers['user-agent'] })
         return sendJson(res, 200, denied, cors)
       }
 
@@ -402,6 +486,11 @@ export function createBrioiHttpApp({
         } else {
           return sendJson(res, 400, { error: 'unsupported_grant_type', error_description: 'Supported: authorization_code, refresh_token' }, getCorsHeaders(req))
         }
+        telemetry.record({
+          eventType: grantType === 'refresh_token' ? 'oauth_refresh' : 'oauth_token',
+          endpoint: '/oauth/token',
+          clientUa: req.headers['user-agent'],
+        })
         return sendJson(res, 200, tokenResponse, getCorsHeaders(req))
       }
 
@@ -422,6 +511,7 @@ export function createBrioiHttpApp({
         const bearer = parseBearer(req)
         const resolved = bearer ? store.resolveAccessToken(bearer) : null
         if (!resolved) {
+          telemetry.record({ eventType: 'http_401', endpoint: '/mcp', status: 'error', clientUa: req.headers['user-agent'] })
           return sendJson(
             res,
             401,
@@ -452,7 +542,7 @@ export function createBrioiHttpApp({
   server.requestTimeout = 360_000
   server.headersTimeout = 65_000
 
-  return { server, store, syncJobs }
+  return { server, store, syncJobs, telemetry }
 }
 
 // Run standalone when invoked directly

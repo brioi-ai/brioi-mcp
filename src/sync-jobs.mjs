@@ -24,11 +24,13 @@ export class SyncJobManager {
     ttlSec = DEFAULT_JOB_TTL_SEC,
     maxGlobalConcurrent = DEFAULT_MAX_GLOBAL_CONCURRENT,
     maxOwnerConcurrent = DEFAULT_MAX_OWNER_CONCURRENT,
+    onEvent = null,
   } = {}) {
     this.db = db
     this.ttlSec = ttlSec
     this.maxGlobalConcurrent = maxGlobalConcurrent
     this.maxOwnerConcurrent = maxOwnerConcurrent
+    this.onEvent = typeof onEvent === 'function' ? onEvent : null
     this.running = new Map() // jobId -> Promise<void>
     this.activeByOwner = new Map() // ownerHash -> number
     this.closed = false
@@ -89,6 +91,7 @@ export class SyncJobManager {
     `).run(jobId, ownerHash, String(model || ''), String(kind || 'image'), now, now, now + this.ttlSec)
 
     this.activeByOwner.set(ownerHash, ownerCount + 1)
+    const startedMs = Date.now()
 
     const promise = (async () => {
       try {
@@ -105,6 +108,13 @@ export class SyncJobManager {
           SET status = ?, urls_json = ?, inline_json = ?, error = ?, updated_at = ?
           WHERE job_id = ?
         `).run(status, JSON.stringify(urls), inlineBlocks, error, nowSec(), jobId)
+        this.onEvent?.({
+          eventType: status === 'completed' ? 'sync_complete' : status === 'delivery_failed' ? 'sync_delivery_failed' : 'sync_failed',
+          model: String(model || ''),
+          status,
+          ownerHash: ownerHash.slice(0, 16),
+          durationMs: Date.now() - startedMs,
+        })
       } catch (err) {
         if (this.closed) return
         const message = String(err?.message || err || 'Image generation failed').slice(0, 600)
@@ -113,6 +123,13 @@ export class SyncJobManager {
           SET status = 'failed', error = ?, updated_at = ?
           WHERE job_id = ?
         `).run(message, nowSec(), jobId)
+        this.onEvent?.({
+          eventType: 'sync_failed',
+          model: String(model || ''),
+          status: 'failed',
+          ownerHash: ownerHash.slice(0, 16),
+          durationMs: Date.now() - startedMs,
+        })
       } finally {
         this.running.delete(jobId)
         const left = (this.activeByOwner.get(ownerHash) || 1) - 1

@@ -24,6 +24,7 @@
     "build": "node scripts/build.mjs",
     "start": "node src/http-server.mjs",
     "start:stdio": "node src/cli.mjs",
+    "stats": "node scripts/stats.mjs",
     "test": "node --test test/*.test.mjs",
     "self-test": "node dist/brioi-mcp-stdio.mjs --self-test",
     "check": "npm run build && npm test && npm run self-test"
