@@ -222,7 +222,8 @@
         "21:9"
       ],
       "defaultAspectRatio": "1:1",
-      "defaultWatermark": false
+      "defaultWatermark": false,
+      "defaultSize": "2K"
     },
     {
       "id": "seedream-5.0-pro",
@@ -246,7 +247,8 @@
         "2:3",
         "21:9"
       ],
-      "defaultAspectRatio": "1:1"
+      "defaultAspectRatio": "1:1",
+      "defaultSize": "2K"
     },
     {
       "id": "muse-image-2.0",
@@ -441,11 +443,9 @@
       "kind": "video",
       "protocol": "video_volcengine",
       "featured": true,
-      "title": "Seedance 2.6 Flash",
+      "title": "Seedance 2.6 Flash Ark",
       "summary": "新一代豆包 Seedance 2.6 高速版（720p/1080p，4–30s，支持文生与全模态多参考，不支持首尾帧）",
       "aliases": [
-        "seedance-2-6-flash",
-        "seedance2.6flash",
         "即梦2.6快",
         "即梦2.6flash"
       ],
@@ -475,11 +475,9 @@
       "kind": "video",
       "protocol": "video_volcengine",
       "featured": true,
-      "title": "Seedance 2.6",
+      "title": "Seedance 2.6 Ark",
       "summary": "新一代豆包 Seedance 2.6 旗舰版（720p/1080p/4k，4–30s，支持全模态多参考，4k 需确认）",
       "aliases": [
-        "seedance-2-6",
-        "seedance2.6",
         "即梦2.6",
         "豆包2.6"
       ],
@@ -537,7 +535,7 @@
         "3:4",
         "9:16"
       ],
-      "defaultAspectRatio": "16:9",
+      "defaultAspectRatio": "9:16",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
       "supportsRefAudio": true
@@ -575,7 +573,7 @@
         "3:4",
         "9:16"
       ],
-      "defaultAspectRatio": "16:9",
+      "defaultAspectRatio": "9:16",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
       "supportsRefAudio": true
@@ -633,7 +631,7 @@
       "defaultResolution": "720p",
       "minDuration": 4,
       "maxDuration": 30,
-      "defaultDuration": 5,
+      "defaultDuration": 4,
       "aspectRatios": [
         "16:9",
         "9:16",
@@ -881,7 +879,7 @@
         "16:9",
         "9:16"
       ],
-      "defaultAspectRatio": "16:9",
+      "defaultAspectRatio": "9:16",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
       "supportsRefAudio": false
@@ -925,9 +923,9 @@
         "seedance 2.6"
       ],
       "resolutions": [
-        "480p",
         "720p",
-        "1080p"
+        "1080p",
+        "4k"
       ],
       "defaultResolution": "720p",
       "aspectRatios": [
@@ -938,14 +936,15 @@
         "3:4",
         "21:9"
       ],
-      "defaultAspectRatio": "16:9",
+      "defaultAspectRatio": "9:16",
       "minDuration": 4,
-      "maxDuration": 15,
+      "maxDuration": 30,
       "defaultDuration": 5,
       "highCostResolutions": [
         "4k",
         "2k"
-      ]
+      ],
+      "supportsFirstLastFrame": true
     },
     {
       "id": "seedance-2-6-flash",
@@ -959,7 +958,6 @@
         "seedance 2.6 flash"
       ],
       "resolutions": [
-        "480p",
         "720p",
         "1080p"
       ],
@@ -972,14 +970,15 @@
         "3:4",
         "21:9"
       ],
-      "defaultAspectRatio": "16:9",
+      "defaultAspectRatio": "9:16",
       "minDuration": 4,
-      "maxDuration": 15,
+      "maxDuration": 30,
       "defaultDuration": 5,
       "highCostResolutions": [
         "4k",
         "2k"
-      ]
+      ],
+      "supportsFirstLastFrame": true
     },
     {
       "id": "minimax-h3-max-turbo",
@@ -993,19 +992,23 @@
         "h3-max-turbo"
       ],
       "resolutions": [
-        "720p",
-        "1080p"
+        "480p",
+        "768p"
       ],
-      "defaultResolution": "720p",
+      "defaultResolution": "480p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9",
+        "adaptive"
       ],
       "defaultAspectRatio": "16:9",
       "minDuration": 5,
-      "maxDuration": 10,
-      "defaultDuration": 6
+      "maxDuration": 15,
+      "defaultDuration": 5
     },
     {
       "id": "minimax-h3",
@@ -1018,19 +1021,23 @@
         "hailuo-h3"
       ],
       "resolutions": [
-        "720p",
-        "1080p"
+        "768p",
+        "2k"
       ],
-      "defaultResolution": "720p",
+      "defaultResolution": "768p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9",
+        "adaptive"
       ],
       "defaultAspectRatio": "16:9",
-      "minDuration": 5,
-      "maxDuration": 10,
-      "defaultDuration": 6
+      "minDuration": 1,
+      "maxDuration": 15,
+      "defaultDuration": 5
     },
     {
       "id": "minimax-h3-max",
@@ -1043,19 +1050,25 @@
         "hailuo-h3-max"
       ],
       "resolutions": [
-        "720p",
-        "1080p"
+        "480p",
+        "768p"
       ],
-      "defaultResolution": "720p",
+      "defaultResolution": "480p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+        "21:9"
       ],
       "defaultAspectRatio": "16:9",
       "minDuration": 5,
-      "maxDuration": 10,
-      "defaultDuration": 6
+      "maxDuration": 15,
+      "defaultDuration": 5,
+      "supportsFirstLastFrame": false
     },
     {
       "id": "wan3.0-video",
@@ -1078,11 +1091,13 @@
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4"
       ],
-      "defaultAspectRatio": "16:9",
-      "minDuration": 5,
-      "maxDuration": 15,
+      "defaultAspectRatio": "9:16",
+      "minDuration": 4,
+      "maxDuration": 30,
       "defaultDuration": 5
     },
     {
@@ -1096,6 +1111,7 @@
         "wan-3-0-prime"
       ],
       "resolutions": [
+        "480p",
         "720p",
         "1080p"
       ],
@@ -1103,11 +1119,13 @@
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4"
       ],
-      "defaultAspectRatio": "16:9",
-      "minDuration": 5,
-      "maxDuration": 15,
+      "defaultAspectRatio": "9:16",
+      "minDuration": 4,
+      "maxDuration": 30,
       "defaultDuration": 5
     },
     {
@@ -1121,18 +1139,20 @@
         "magi2"
       ],
       "resolutions": [
-        "720p",
         "1080p"
       ],
-      "defaultResolution": "720p",
+      "defaultResolution": "1080p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9"
       ],
       "defaultAspectRatio": "16:9",
-      "minDuration": 5,
-      "maxDuration": 15,
+      "minDuration": 4,
+      "maxDuration": 30,
       "defaultDuration": 5
     },
     {
@@ -1146,19 +1166,23 @@
         "sora-2"
       ],
       "resolutions": [
-        "720p",
-        "1080p"
+        "480p",
+        "720p"
       ],
       "defaultResolution": "720p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9"
       ],
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
       "maxDuration": 15,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "supportsFirstLastFrame": false
     },
     {
       "id": "muse-video",
@@ -1166,24 +1190,27 @@
       "protocol": "video_v1_ref",
       "featured": false,
       "title": "Muse Video",
-      "summary": "Meta Muse Video 第一代按秒视频生成",
+      "summary": "Muse Video 第一代，固定 720p，按请求时长计费。纯生成超过 10 秒按 20、30、40 秒分档出片，视频续写限 11–40 秒。",
       "aliases": [
         "muse-video-1"
       ],
       "resolutions": [
-        "720p",
-        "1080p"
+        "720p"
       ],
       "defaultResolution": "720p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4"
       ],
       "defaultAspectRatio": "16:9",
-      "minDuration": 5,
-      "maxDuration": 10,
-      "defaultDuration": 5
+      "minDuration": 2,
+      "maxDuration": 40,
+      "defaultDuration": 5,
+      "supportsRefAudio": false,
+      "supportsRefVideo": true
     },
     {
       "id": "seedance-2-0",
@@ -1198,17 +1225,21 @@
       "resolutions": [
         "480p",
         "720p",
-        "1080p"
+        "1080p",
+        "4k"
       ],
       "defaultResolution": "720p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9"
       ],
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
-      "maxDuration": 12,
+      "maxDuration": 15,
       "defaultDuration": 5
     },
     {
@@ -1221,18 +1252,20 @@
       "aliases": [],
       "resolutions": [
         "480p",
-        "720p",
-        "1080p"
+        "720p"
       ],
       "defaultResolution": "720p",
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9"
       ],
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
-      "maxDuration": 12,
+      "maxDuration": 15,
       "defaultDuration": 5
     },
     {
@@ -1251,12 +1284,16 @@
       "aspectRatios": [
         "16:9",
         "9:16",
-        "1:1"
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9"
       ],
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
-      "maxDuration": 12,
+      "maxDuration": 15,
       "defaultDuration": 5
     }
-  ]
+  ],
+  "revision": 3
 }

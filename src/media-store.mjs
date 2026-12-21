@@ -145,6 +145,24 @@ export async function readLocalMediaFile(filePath, { allowedCategories = ['image
   }
 }
 
+export function inferReferenceMime(value) {
+  const path = /^https?:/i.test(value) ? new URL(value).pathname : value
+  return EXT_TO_MIME[extname(path).toLowerCase()] || null
+}
+
+function requireMedia(bytes, kind, hint) {
+  const detected = detectMimeFromBuffer(bytes)
+  if (detected?.startsWith(kind + '/')) return detected
+  if (/^(?:<!doctype|<html|<\?xml|<error|\{\s*"error")/i.test(bytes.subarray(0, 128).toString('utf8').trimStart())) {
+    throw new Error('Download did not contain a recognizable ' + kind + ' file.')
+  }
+  // Raw AAC and PCM do not carry a container signature.
+  const type = String(hint || '').split(';')[0].trim().toLowerCase()
+  if (kind === 'audio' && !detected && type === 'audio/pcm') return type
+  if (kind === 'audio' && !detected && type === 'audio/aac' && bytes[0] === 255 && (bytes[1] & 246) === 240) return type
+  throw new Error('Download did not contain a recognizable ' + kind + ' file. Retry delivery using the original task ID.')
+}
+
 function makeUniqueFilename(prefix, mimeType) {
   const now = new Date()
   const pad = (n) => String(n).padStart(2, '0')
@@ -198,7 +216,7 @@ export async function saveImageBytes(bytes, { mimeHint = '', outputDir = '' } = 
   if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
     throw new Error('Downloaded image bytes are empty')
   }
-  const detectedMime = detectMimeFromBuffer(bytes) || (mimeHint && mimeHint.startsWith('image/') ? mimeHint.split(';')[0].trim() : null)
+  const detectedMime = requireMedia(bytes, 'image', mimeHint)
   if (!detectedMime || !detectedMime.startsWith('image/')) {
     throw new Error('Response is not a valid image (expected PNG/JPEG/WebP/GIF)')
   }
@@ -215,7 +233,7 @@ export async function saveVideoBytes(bytes, { mimeHint = '', outputDir = '' } = 
   if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
     throw new Error('Downloaded video bytes are empty')
   }
-  const detectedMime = detectMimeFromBuffer(bytes) || (mimeHint && mimeHint.startsWith('video/') ? mimeHint.split(';')[0].trim() : 'video/mp4')
+  const detectedMime = requireMedia(bytes, 'video', mimeHint)
   const targetDir = outputDir ? resolve(outputDir) : getMediaDir()
   await ensureMediaDir(targetDir)
   const filename = makeUniqueFilename('brioi-vid', detectedMime)
@@ -228,7 +246,7 @@ export async function saveAudioBytes(bytes, { mimeHint = '', outputDir = '' } = 
   if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
     throw new Error('Audio bytes are empty')
   }
-  const detectedMime = detectMimeFromBuffer(bytes) || (mimeHint && mimeHint.startsWith('audio/') ? mimeHint.split(';')[0].trim() : 'audio/mpeg')
+  const detectedMime = requireMedia(bytes, 'audio', mimeHint)
   const targetDir = outputDir ? resolve(outputDir) : getMediaDir()
   await ensureMediaDir(targetDir)
   const filename = makeUniqueFilename('brioi-aud', detectedMime)

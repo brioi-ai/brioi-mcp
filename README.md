@@ -31,7 +31,7 @@ curl -fsSL https://mcp.brioi.com/install.sh | bash
 ```
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell 7+, pwsh)
 irm https://mcp.brioi.com/install.ps1 | iex
 ```
 
@@ -55,7 +55,7 @@ Add a Custom Connector with Remote Server URL **`https://mcp.brioi.com/mcp`** an
 
 ### Local Stdio Mode (Automatic Local File Upload & Download to `~/Downloads/BrioiMedia`)
 
-Run directly via `npx` (`Node >= 20`, no global install needed):
+Run directly via `npx` (`Node >= 20.3`, no global install needed):
 
 ```json
 {
@@ -83,12 +83,12 @@ Or verify locally with `npx -y @brioi-ai/mcp@latest --self-test` (a standalone z
 | `search_docs` | Public | Free | Search 34+ bilingual (en/zh) Brioi API guides |
 | `get_doc` | Public | Free | Read full Markdown documentation by slug |
 | `get_service_status` | Public | Free | Live gateway status, active incidents & 24h model availability |
-| `prepare_upload` | OAuth / Key | **Free** | Get a free 20h presigned PUT URL (`POST /v1/media/upload`, works even at $0 balance) for reference images/videos/audio |
+| `prepare_upload` | OAuth / Key | **Free** | Use the PUT URL within 5 minutes for images/audio or 30 minutes for videos. The public link lasts 20 hours |
 | `generate_image` | OAuth / Key | Paid | Generate or edit 1–4 images (Nano Banana 3 1K–8K, GPT Image 2.6 w/ GIF, Seedream 5.5, Muse Image 2.0) with `dry_run` & `max_cost_usd` guard |
 | `generate_video` | OAuth / Key | Paid | Submit async video jobs (Seedance 2.6/2.5, Kling 4.5 + 480p→1080p finalize, Muse Video 2.0, PixVerse V7, HappyWan) with `dry_run` & `max_cost_usd` guard |
 | `generate_audio` | OAuth / Key | Paid | Generate speech (Gemini 3.8 Flash TTS) or audio/music/stems/dubbing (Seed Audio 1.5) |
 | `test_chat` | OAuth / Key | Paid | Lightweight non-streaming LLM test message (Claude 5.5, GPT-6.3, Gemini 4, DeepSeek V4, Qwen 4 Max) |
-| `get_task` | OAuth / Key | Free | Poll async video/image/audio task with `wait_seconds`; failed async tasks are refunded automatically |
+| `get_task` | OAuth / Key | Free | Poll async video/image/audio tasks (and slow `mcp_sync:...` Nano Banana 3 renders on remote MCP) with `wait_seconds` (up to 45 seconds per call). Check billing history for settlement |
 | `get_balance` | OAuth / Key | Free | Inspect MCP key remaining cap, spend, expiry & wallet balance (read-only) |
 
 *(Local stdio mode also includes `open_media` to open saved files in `~/Downloads/BrioiMedia/`.)*
@@ -111,3 +111,10 @@ npm run check
 ## License
 
 MIT
+
+## Budget and recovery
+
+- Set a dedicated key limit. Preview images, video and audio with `dry_run: true`. The `max_cost_usd` threshold checks the public estimate and blocks unpriced calls. Actual charges depend on group, output and usage.
+- For Kling, only a **Kling | Official** 480p draft marked `finalizable` can be upgraded. Check `finalize_before`, then preview `generate_video(finalize_task_id=..., dry_run=true)`. Get approval before confirming with `confirm_high_cost: true`. The one-time 1080p upgrade costs extra.
+- Use `get_task` for each ID in `pendingTaskIds` (including `mcp_sync:...` IDs returned automatically when a remote Nano Banana 3 render takes longer than ~40s). Keep `slots` from partial batches. Check unknown submissions in usage history before retrying. Retry only failed or unsubmitted slots. For `delivery_failed` retry retrieval using the original ID where available.
+- Cancellation stops further submissions in a batch when received. Already accepted work may still finish and incur charges. HTTP cancellation across requests requires both POSTs to reach the same worker.

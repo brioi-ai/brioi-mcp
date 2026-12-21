@@ -7,6 +7,7 @@
 # API key is written to disk. Safe to re-run; existing entries are preserved.
 
 set -euo pipefail
+umask 077
 
 MCP_NAME="brioi"
 MCP_URL="https://mcp.brioi.com/mcp"
@@ -68,15 +69,63 @@ json_merge_write() {
   local file="$1" parent="$2" entry="$3"
   local dir tmp
   dir="$(dirname "$file")"
-  mkdir -p "$dir"
-  [[ -f "$file" ]] && [[ ! -f "${file}.brioi.bak" ]] && cp "$file" "${file}.brioi.bak"
-  tmp="$(mktemp)"
+  mkdir -p "$dir" || return 1
+  if [[ -f "$file" && ! -f "${file}.brioi.bak" ]]; then
+    cp "$file" "${file}.brioi.bak" || return 1
+  fi
+  tmp="$(mktemp "$dir/.brioi.XXXXXX")" || return 1
   local input="{}"
   [[ -s "$file" ]] && input="$(cat "$file")"
 
-  if has jq; then
+  if [[ "$parent" == servers ]] && has_python; then
+    # VS Code accepts JSONC. Insert a single property and preserve all comments.
+    python3 - "$file" "$parent" "$MCP_NAME" "$entry" >"$tmp" <<'PYTHON'
+import json, re, sys
+from pathlib import Path
+path, parent, name, entry = sys.argv[1:]
+raw = Path(path).read_text(encoding="utf-8-sig") if Path(path).exists() else ""
+if not raw.strip(): raw = "{}"
+token = re.compile(r'"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/', re.S)
+clean = token.sub(lambda m: m[0] if m[0][0] == '"' else ' ' * len(m[0]), raw)
+clean = re.sub(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])', lambda m: ' ' if m[0] == ',' else m[0], clean)
+def unique(pairs):
+    if len(dict(pairs)) != len(pairs): raise ValueError("Duplicate JSON key")
+    return dict(pairs)
+obj = json.loads(clean, object_pairs_hook=unique)
+if not isinstance(obj, dict) or not isinstance(obj.get(parent, {}), dict):
+    raise ValueError("Expected server configuration object")
+if name in obj.get(parent, {}):
+    sys.exit(10)
+pos = clean.index('{') + 1
+field = json.dumps(name) + ': ' + entry
+target = obj
+if parent in obj:
+    decoder = json.JSONDecoder()
+    def skip(i):
+        while clean[i].isspace(): i += 1
+        return i
+    while True:
+        key, end = decoder.raw_decode(clean, skip(pos))
+        pos = skip(skip(end) + 1)
+        if key == parent: break
+        _, end = decoder.raw_decode(clean, pos)
+        pos = skip(end) + 1
+    pos += 1
+    target = obj[parent]
+else:
+    field = json.dumps(parent) + ': {' + field + '}'
+field += ',' if target else ''
+json.loads(clean[:pos] + field + clean[pos:])
+sys.stdout.write(raw[:pos] + field + raw[pos:])
+PYTHON
+    local rc=$?
+    if (( rc != 0 )); then
+      rm -f "$tmp"
+      return "$rc"
+    fi
+  elif has jq; then
     printf '%s' "$input" | jq --arg p "$parent" --arg n "$MCP_NAME" --argjson e "$entry" \
-      '.[$p] = ((.[$p] // {}) + {($n): $e})' >"$tmp" 2>/dev/null
+      '.[$p] = ((.[$p] // {}) + {($n): $e})' >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   elif has node; then
     node -e '
       const fs = require("fs");
@@ -84,7 +133,7 @@ json_merge_write() {
       const cfg = JSON.parse(input);
       cfg[parent] = { ...(cfg[parent] || {}), [name]: JSON.parse(entry) };
       process.stdout.write(JSON.stringify(cfg, null, 2) + "\n");
-    ' "$input" "$parent" "$MCP_NAME" "$entry" >"$tmp" 2>/dev/null
+    ' "$input" "$parent" "$MCP_NAME" "$entry" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   elif has_python; then
     python3 -c '
 import json, sys
@@ -92,14 +141,14 @@ raw, parent, name, entry = sys.argv[1:]
 cfg = json.loads(raw)
 cfg.setdefault(parent, {})[name] = json.loads(entry)
 print(json.dumps(cfg, indent=2))
-' "$input" "$parent" "$MCP_NAME" "$entry" >"$tmp" 2>/dev/null
+' "$input" "$parent" "$MCP_NAME" "$entry" >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   else
     rm -f "$tmp"
     return 1
   fi
 
   if [[ -s "$tmp" ]]; then
-    mv "$tmp" "$file"
+    mv "$tmp" "$file" || return 1
     return 0
   fi
   rm -f "$tmp"
@@ -114,6 +163,8 @@ setup_json_client() {
   fi
   if json_merge_write "$file" "$parent" "$entry"; then
     configured "$label" "$next" "$(pretty_path "$file")"
+  elif [[ $? == 10 ]]; then
+    skipped "$label" "already configured ($(pretty_path "$file"))"
   else
     failed "$label" "could not update $(pretty_path "$file"); see $DOCS_URL"
   fi
@@ -133,13 +184,24 @@ setup_claude_code() {
 setup_codex() {
   has codex || return 0
   local config="${CODEX_HOME:-$HOME/.codex}/config.toml"
-  if grep -qE "^\[mcp_servers\.${MCP_NAME}\]" "$config" 2>/dev/null; then
+  local dir stage
+  dir="$(dirname "$config")"
+  if [[ -s "$config" ]] && codex mcp get "$MCP_NAME" >/dev/null 2>&1; then
     skipped "Codex CLI" "already configured ($(pretty_path "$config"))"
     return 0
   fi
-  mkdir -p "$(dirname "$config")"
-  [[ -f "$config" && ! -f "${config}.brioi.bak" ]] && cp "$config" "${config}.brioi.bak"
-  printf '\n[mcp_servers.%s]\nurl = "%s"\n' "$MCP_NAME" "$MCP_URL" >>"$config"
+  mkdir -p "$dir"
+  stage="$(mktemp -d "$dir/.brioi.XXXXXX")"
+  if [[ -f "$config" ]]; then cp "$config" "$stage/config.toml"; fi
+  printf '\n[mcp_servers.%s]\nurl = "%s"\ntool_timeout_sec = 300\n' "$MCP_NAME" "$MCP_URL" >>"$stage/config.toml"
+  if ! CODEX_HOME="$stage" codex mcp get "$MCP_NAME" >/dev/null 2>&1; then
+    rm -rf "$stage"
+    failed "Codex CLI" "cannot validate TOML, original unchanged"
+    return 0
+  fi
+  if [[ -f "$config" && ! -f "${config}.brioi.bak" ]]; then cp "$config" "${config}.brioi.bak"; fi
+  mv "$stage/config.toml" "$config"
+  rm -rf "$stage"
   configured "Codex CLI" "run: codex mcp login $MCP_NAME" "$(pretty_path "$config")"
 }
 
@@ -196,3 +258,5 @@ if (( ${#CONFIGURED[@]} > 0 )); then
 elif (( ${#FAILED[@]} == 0 )); then
   info "No new agents needed changes. Docs & manual setup: $DOCS_URL"
 fi
+
+if (( ${#FAILED[@]} > 0 )); then exit 1; fi

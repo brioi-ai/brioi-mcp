@@ -2,6 +2,7 @@
 #
 #   irm https://mcp.brioi.com/install.ps1 | iex
 #
+if ($PSVersionTable.PSVersion.Major -lt 7) { throw "Run this installer in PowerShell 7 or newer (pwsh)." }
 $ErrorActionPreference = "Stop"
 $McpName = "brioi"
 $McpUrl = "https://mcp.brioi.com/mcp"
@@ -16,7 +17,7 @@ function Merge-JsonMcp {
   $obj = @{}
   if (Test-Path $Path) {
     $raw = Get-Content -Raw -Path $Path
-    if ($raw.Trim().Length -gt 0) {
+    if (-not [string]::IsNullOrWhiteSpace($raw)) {
       $obj = $raw | ConvertFrom-Json -AsHashtable
     }
     if (-not (Test-Path "$Path.brioi.bak")) { Copy-Item $Path "$Path.brioi.bak" }
@@ -27,7 +28,7 @@ function Merge-JsonMcp {
     return
   }
   $obj[$Parent][$McpName] = $Entry
-  ($obj | ConvertTo-Json -Depth 10) | Set-Content -Path $Path -Encoding UTF8
+  ($obj | ConvertTo-Json -Depth 100 -WarningAction Stop) | Set-Content -Path $Path -Encoding UTF8
   Write-Host "  + $Label configured ($Path)" -ForegroundColor Green
   Write-Host "    Next: $Next" -ForegroundColor Gray
 }
@@ -39,22 +40,39 @@ if (Get-Command claude -ErrorAction SilentlyContinue) {
       Write-Host "  - Claude Code already configured" -ForegroundColor DarkGray
     } else {
       & claude mcp add --transport http --scope user $McpName $McpUrl *> $null
+      if ($LASTEXITCODE -ne 0) { throw "Claude Code setup failed" }
       Write-Host "  + Claude Code configured (run /mcp -> brioi -> Authenticate)" -ForegroundColor Green
     }
   } catch {
-    Write-Host "  ! Claude Code: run 'claude mcp add --transport http --scope user $McpName $McpUrl'" -ForegroundColor Yellow
+    throw "Claude Code: run 'claude mcp add --transport http --scope user $McpName $McpUrl'"
   }
 }
 
 if (Get-Command codex -ErrorAction SilentlyContinue) {
-  $codexCfg = Join-Path $HOME ".codex\config.toml"
-  $codexDir = Split-Path -Parent $codexCfg
+  $codexDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
+  $codexCfg = Join-Path $codexDir "config.toml"
   if (-not (Test-Path $codexDir)) { New-Item -ItemType Directory -Force -Path $codexDir | Out-Null }
-  if ((Test-Path $codexCfg) -and (Select-String -Path $codexCfg -Pattern "^\[mcp_servers\.$McpName\]" -Quiet)) {
-    Write-Host "  - Codex CLI already configured ($codexCfg)" -ForegroundColor DarkGray
+  & codex mcp get $McpName *> $null
+  if ($LASTEXITCODE -eq 0) {
+    Write-Host "  - Codex CLI already configured ($codexCfg)"
   } else {
-    Add-Content -Path $codexCfg -Value "`n[mcp_servers.$McpName]`nurl = `"$McpUrl`"`n"
-    Write-Host "  + Codex CLI configured (run: codex mcp login $McpName)" -ForegroundColor Green
+    $oldHome = $env:CODEX_HOME
+    $stage = Join-Path $codexDir ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    try {
+      $env:CODEX_HOME = $stage
+      $candidate = Join-Path $stage "config.toml"
+      if (Test-Path $codexCfg) { Copy-Item $codexCfg $candidate }
+      Add-Content -Path $candidate -Value "`n[mcp_servers.$McpName]`nurl = `"$McpUrl`"`ntool_timeout_sec = 300`n"
+      & codex mcp get $McpName *> $null
+      if ($LASTEXITCODE -ne 0) { throw "Cannot validate TOML. Original unchanged." }
+      if ((Test-Path $codexCfg) -and (-not (Test-Path "$codexCfg.brioi.bak"))) { Copy-Item $codexCfg "$codexCfg.brioi.bak" }
+      Move-Item -Force $candidate $codexCfg
+      Write-Host "  + Codex CLI configured (run: codex mcp login $McpName)"
+    } finally {
+      $env:CODEX_HOME = $oldHome
+      Remove-Item -Recurse -Force $stage
+    }
   }
 }
 

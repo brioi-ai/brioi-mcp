@@ -6,21 +6,65 @@ function roundMoney(value, digits = 4) {
   return Math.round(value * scale) / scale
 }
 
-function pickRateFromMap(rateMap, keyHint) {
-  if (!rateMap || typeof rateMap !== 'object') return null
-  if (keyHint) {
-    const exact = Object.entries(rateMap).find(([k]) => k.toLowerCase() === String(keyHint).toLowerCase())
-    if (exact && Number.isFinite(Number(exact[1]))) return { tier: exact[0], rate: Number(exact[1]) }
-    const partial = Object.entries(rateMap).find(([k]) => k.toLowerCase().includes(String(keyHint).toLowerCase()))
-    if (partial && Number.isFinite(Number(partial[1]))) return { tier: partial[0], rate: Number(partial[1]) }
+function pickRateFromMap(map, hint) {
+  if (!map) return null
+  const key = Object.keys(map).find(k => k.toLowerCase() === String(hint).toLowerCase())
+    ?? (Object.hasOwn(map, '*') ? '*' : null)
+  return key && Number(map[key]) > 0 ? { tier: key, rate: Number(map[key]) } : null
+}
+
+function unknown(model, note) {
+  return { model: model.id, billing: model.billing, estimatedUsd: null, estimatedCny: null, note }
+}
+
+const audioRates = {
+  separate_audio: '音频分轨', video_reference_to_audio: '含视频参考/翻配',
+  dubbing_video: '含视频参考/翻配', text_to_audio: '文生/多模态配音', reference_to_audio: '文生/多模态配音',
+}
+
+function imageTier(model, params) {
+  const seedream = model.id.startsWith('seedream-')
+  let size = String(params.size || params.resolution || (seedream ? '2K' : '1K')).toUpperCase()
+  const pixels = /^(\d+)X(\d+)$/.exec(size)
+  if (pixels) {
+    const max = Math.max(+pixels[1], +pixels[2])
+    if (seedream) size = max <= 1792 ? '1K' : '2K'
+    else size = max <= 1536 ? '1K' : max <= 3072 ? '2K' : '4K'
   }
-  if (rateMap['*'] !== undefined && Number.isFinite(Number(rateMap['*']))) {
-    return { tier: '*', rate: Number(rateMap['*']) }
+  if (size === 'AUTO') size = '1K'
+  const refs = params.reference_count ?? ((params.source_urls?.length || 0) + (params.source_paths?.length || 0))
+  if (model.id === 'seedream-5.5' && refs) size += '·' + Math.min(refs, 10) + '图' + (refs >= 10 ? '+' : '')
+  return size
+}
+
+function tierRates(model, suffix) {
+  const tiers = model['perCallTiers' + suffix]
+  if (!tiers?.length) {
+    const value = model['perCall' + suffix]
+    // A scalar next to a tier array is the starting price, never a missing tier.
+    if ((model.perCallTiersCny?.length || model.perCallTiersUsd?.length) && typeof value !== 'object') return undefined
+    return value
   }
-  const entries = Object.entries(rateMap).filter(([, v]) => Number.isFinite(Number(v)))
-  if (entries.length === 0) return null
-  entries.sort((a, b) => Number(a[1]) - Number(b[1]))
-  return { tier: entries[0][0], rate: Number(entries[0][1]) }
+  return Object.fromEntries(tiers.map(t => [t.label.replace(/（默认）/g, ''), t['price' + suffix]]))
+}
+
+export function quoteForRequest(pricing, model, spec, params) {
+  if (!model || pricing?.stale) return null
+  const effective = {
+    ...params,
+    duration: params.duration ?? spec?.defaultDuration ?? (model.id === 'seed-audio-1.5' ? 10 : undefined),
+    resolution: params.resolution || spec?.defaultResolution,
+    size: params.size || spec?.defaultSize,
+  }
+  const estimate = estimateModelCost(model, effective, pricing?.usdExchangeRate)
+  if (model.id === 'kling-4.5-preview' && model.officialRates && model.group !== 'Kling | Official') {
+    // Public quotes retain the starting rate. Check the budget against both
+    // published groups when the tool cannot determine the caller's group.
+    const official = estimateModelCost({ ...model, ...model.officialRates }, effective, pricing.usdExchangeRate)
+    estimate.officialEstimate = { group: model.officialRates.group, usd: official.estimatedUsd, cny: official.estimatedCny }
+    estimate.note = 'Check your key group. Budget checks use the higher published quote.'
+  }
+  return estimate
 }
 
 export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD_EXCHANGE_RATE) {
@@ -28,10 +72,12 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
     return null
   }
   const rate = Number(exchangeRate) > 0 ? Number(exchangeRate) : DEFAULT_USD_EXCHANGE_RATE
+  const count = Math.max(1, Number(params.count ?? params.n ?? 1))
   const billing = String(model.billing || '')
 
   if (billing === 'per_million_tokens') {
     const inputTokens = Math.max(0, Number(params.input_tokens ?? 10000))
+    if (model.longContext && inputTokens > model.longContext.aboveInputTokens) model = { ...model, ...model.longContext }
     const cachedInputTokens = Math.max(0, Math.min(inputTokens, Number(params.cached_input_tokens ?? 0)))
     const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens)
     const outputTokens = Math.max(0, Number(params.output_tokens ?? 2000))
@@ -57,8 +103,8 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
       model: model.id,
       name: model.name,
       billing,
-      estimatedUsd: roundMoney(usd, 6),
-      estimatedCny: roundMoney(cny, 5),
+      estimatedUsd: roundMoney(usd * count, 6),
+      estimatedCny: roundMoney(cny * count, 5),
       breakdown: {
         inputTokens,
         cachedInputTokens,
@@ -74,23 +120,29 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
 
   if (billing === 'per_second') {
     const seconds = Math.max(1, Number(params.duration ?? params.seconds ?? 5))
-    const tierHint = params.resolution || params.mode || ''
-    const usdPick = pickRateFromMap(model.perSecondUsd, tierHint)
-    const cnyPick = pickRateFromMap(model.perSecondCny, tierHint)
-
-    const unitUsd = usdPick ? usdPick.rate : Number(model.startingRateUsd ?? (Number(model.startingRateCny || 0) / rate))
-    const unitCny = cnyPick ? cnyPick.rate : Number(model.startingRateCny ?? unitUsd * rate)
-
+    const hasVideo = !!(params.has_reference_video || params.reference_video_seconds)
+    const audio = model.id === 'seed-audio-1.5'
+    const mode = params.video_url ? 'video_reference_to_audio' : (params.mode || params.resolution || 'text_to_audio')
+    const tierHint = audio ? (audioRates[mode] || mode) : params.resolution
+    const useRef = hasVideo && model.referenceVideoPerSecondCny
+    const usdPick = pickRateFromMap(useRef ? model.referenceVideoPerSecondUsd : model.perSecondUsd, tierHint)
+    const cnyPick = pickRateFromMap(useRef ? model.referenceVideoPerSecondCny : model.perSecondCny, tierHint)
+    if (!usdPick && !cnyPick) return unknown(model, 'No matching rate. Choose an explicit supported resolution or audio mode.')
+    const unitUsd = usdPick?.rate ?? cnyPick.rate / rate
+    const unitCny = cnyPick?.rate ?? unitUsd * rate
+    if (hasVideo && model.id === 'muse-video-2.0') {
+      return unknown(model, 'Muse reference video charges depend on group and input duration. Check the key group before submitting.')
+    }
     return {
       model: model.id,
       name: model.name,
       billing,
       tier: usdPick?.tier || cnyPick?.tier || 'default',
-      seconds,
+      seconds, count,
       unitUsd: roundMoney(unitUsd, 5),
       unitCny: roundMoney(unitCny, 4),
-      estimatedUsd: roundMoney(unitUsd * seconds, 4),
-      estimatedCny: roundMoney(unitCny * seconds, 4),
+      estimatedUsd: roundMoney(unitUsd * seconds * count, 8),
+      estimatedCny: roundMoney(unitCny * seconds * count, 8),
       officialReference: model.officialReference || null,
     }
   }
@@ -99,21 +151,23 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
     const seconds = Math.max(1, Number(params.duration ?? params.seconds ?? 5))
     const resolution = String(params.resolution || '720p').toLowerCase()
     const clips = Array.isArray(model.exampleClips) ? model.exampleClips : []
-    const matched = clips.find((c) => String(c.resolution || '').toLowerCase() === resolution && c.videoInput !== 'with_video')
-      || clips.find((c) => String(c.resolution || '').toLowerCase() === resolution)
-      || clips[0]
-
+    const input = Number(params.reference_video_seconds || 0)
+    if (params.has_reference_video && !input) return unknown(model, 'Provide reference_video_seconds for a video input quote.')
+    const matched = clips.find(c => String(c.resolution).toLowerCase() === resolution &&
+      (input ? ['video', 'with_video'].includes(c.videoInput) : !c.videoInput || c.videoInput === 'none'))
     if (matched && Number(matched.estimatedCny) > 0) {
       const baseSecMatch = /(\d+)\s*s/i.exec(String(matched.label || '5s'))
       const baseSec = baseSecMatch ? Math.max(1, Number(baseSecMatch[1])) : 5
-      const factor = seconds / baseSec
+      const baseInput = input ? Number(/\+(\d+)\s*s/i.exec(matched.label)?.[1]) : 0
+      if (input && !baseInput) return unknown(model, 'No matching reference clip rate.')
+      const factor = (seconds + input) * count / (baseSec + baseInput)
       const estCny = Number(matched.estimatedCny) * factor
       const estUsd = Number(matched.estimatedUsd || (Number(matched.estimatedCny) / rate)) * factor
       return {
         model: model.id,
         name: model.name,
         billing,
-        resolution: matched.resolution || resolution,
+        resolution, count, referenceVideoSeconds: input,
         seconds,
         estimatedUsd: roundMoney(estUsd, 4),
         estimatedCny: roundMoney(estCny, 4),
@@ -135,22 +189,14 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
   }
 
   if (billing === 'per_call') {
-    const count = Math.max(1, Number(params.count ?? params.n ?? 1))
-    const sizeHint = params.size || params.resolution || ''
-    let unitUsd
-    let unitCny
-    let tier = 'default'
-
-    if (typeof model.perCallUsd === 'object' && model.perCallUsd !== null) {
-      const pUsd = pickRateFromMap(model.perCallUsd, sizeHint)
-      const pCny = pickRateFromMap(model.perCallCny, sizeHint)
-      tier = pUsd?.tier || pCny?.tier || 'default'
-      unitUsd = pUsd ? pUsd.rate : Number(model.startingRateUsd || 0)
-      unitCny = pCny ? pCny.rate : unitUsd * rate
-    } else {
-      unitUsd = Number(model.perCallUsd ?? (Number(model.perCallCny || 0) / rate))
-      unitCny = Number(model.perCallCny ?? unitUsd * rate)
-    }
+    const usdRates = tierRates(model, 'Usd')
+    const cnyRates = tierRates(model, 'Cny')
+    const tier = typeof usdRates === 'object' || typeof cnyRates === 'object' ? imageTier(model, params) : 'default'
+    const usd = typeof usdRates === 'object' ? pickRateFromMap(usdRates, tier)?.rate : usdRates
+    const cny = typeof cnyRates === 'object' ? pickRateFromMap(cnyRates, tier)?.rate : cnyRates
+    if (!(usd > 0 || cny > 0)) return unknown(model, 'No price for image tier ' + tier)
+    const unitUsd = usd > 0 ? usd : cny / rate
+    const unitCny = cny > 0 ? cny : unitUsd * rate
 
     return {
       model: model.id,
@@ -167,7 +213,6 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
   }
 
   if (billing === 'capped_image_tokens') {
-    const count = Math.max(1, Number(params.count ?? params.n ?? 1))
     const floorUsd = Number(model.outputFloorPerRequestUsd ?? (Number(model.outputFloorPerRequestCny || 0) / rate))
     const floorCny = Number(model.outputFloorPerRequestCny ?? floorUsd * rate)
     const capUsd = Number(model.capPerImageUsd ?? (Number(model.capPerImageCny || 0) / rate))
@@ -210,6 +255,14 @@ export function checkWalletGuardrail({
     ? Number(params.max_cost_usd)
     : null
 
+  if (!(estimate?.estimatedUsd > 0) || !Number.isFinite(estimate.estimatedUsd)) {
+    if (maxCostUsd !== null || !params.confirm_high_cost) {
+      return { blocked: true, reason: 'Reliable price unavailable. Cannot verify max_cost_usd or submit automatically. ' + (estimate?.note || 'Refresh pricing before retrying.') }
+    }
+  }
+  if (estimate?.officialEstimate?.usd > estimate?.estimatedUsd) {
+    estimate = { ...estimate, estimatedUsd: estimate.officialEstimate.usd, estimatedCny: estimate.officialEstimate.cny }
+  }
   if (maxCostUsd !== null && Number.isFinite(maxCostUsd) && estimate && Number.isFinite(estimate.estimatedUsd)) {
     if (estimate.estimatedUsd > maxCostUsd) {
       return {

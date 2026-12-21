@@ -1,9 +1,10 @@
+import { setTimeout as sleep } from 'node:timers/promises'
 import { lookup } from 'node:dns/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { detectMimeFromBuffer, readLocalMediaFile } from './media-store.mjs'
+import { detectMimeFromBuffer, readLocalMediaFile, inferReferenceMime } from './media-store.mjs'
 
 const MAX_REMOTE_DOWNLOAD_BYTES = 25 * 1024 * 1024 // 25 MiB cap for SSRF-guarded downloads
 
@@ -59,7 +60,21 @@ export async function assertSafeRemoteUrl(rawUrl) {
 }
 
 export const DEFAULT_BASE_URL = 'https://vip.brioi.com'
+export const DEFAULT_SYNC_IMAGE_TIMEOUT_MS = 300_000
 const MEDIA_VIEW_ALLOWED_HOSTS = new Set(['dl.brioi.com', 'media.brioi.com'])
+
+export function getSyncImageTimeoutMs() {
+  const raw = Number(process.env.BRIOI_SYNC_IMAGE_TIMEOUT_MS)
+  if (Number.isFinite(raw) && raw >= 10_000 && raw <= 600_000) return Math.floor(raw)
+  return DEFAULT_SYNC_IMAGE_TIMEOUT_MS
+}
+
+function isTransientNetworkError(err) {
+  if (!err || err.name === 'AbortError') return false
+  const msg = String(err?.message || err)
+  const code = String(err?.cause?.code || err?.code || '')
+  return /fetch failed|ECONNRESET|ETIMEDOUT|EPIPE|UND_ERR_|Premature close|other side closed|socket hang up|network/i.test(`${msg} ${code}`)
+}
 
 export function sanitizeErrorText(text) {
   return String(text || '')
@@ -112,14 +127,14 @@ export function loadLocalApiKey() {
 export function encodeTaskId(prefix, rawId) {
   const id = String(rawId || '').trim()
   if (!id) throw new Error('Gateway did not return a valid task_id')
-  if (/^(img_gen|img_edit|vid|vid_volc|aud):/.test(id)) return id
+  if (/^(img_gen|img_edit|vid|vid_volc|aud|mcp_sync):/.test(id)) return id
   return `${prefix}:${id}`
 }
 
 export function parseTaskId(input, fallbackKind = '') {
   const raw = String(input || '').trim()
   if (!raw) throw new Error('task_id cannot be empty')
-  const match = /^(img_gen|img_edit|vid|vid_volc|aud):(.+)$/.exec(raw)
+  const match = /^(img_gen|img_edit|vid|vid_volc|aud|mcp_sync):(.+)$/.exec(raw)
   if (match) {
     return { prefix: match[1], rawId: match[2].trim() }
   }
@@ -182,7 +197,7 @@ export async function fetchAvailableModelIds({
   const res = await fetchImpl(`${baseUrl}/v1/models`, {
     method: 'GET',
     headers: getGatewayHeaders(apiKey),
-    signal: signal || AbortSignal.timeout(15_000),
+    signal: requestSignal(signal, 15_000),
   })
   const json = await parseJsonResponse(res, 'List available models')
   const ids = new Set()
@@ -204,7 +219,7 @@ export async function fetchTokenUsage({
   const res = await fetchImpl(`${baseUrl}/api/usage/token/`, {
     method: 'GET',
     headers: getGatewayHeaders(apiKey),
-    signal: signal || AbortSignal.timeout(12_000),
+    signal: requestSignal(signal, 12_000),
   })
   const json = await parseJsonResponse(res, 'Check token usage and balance')
   const data = json?.data || json
@@ -260,7 +275,7 @@ export async function prepareMediaUpload({
       size: Number(size),
       ...(filename ? { filename: String(filename) } : {}),
     }),
-    signal: signal || AbortSignal.timeout(20_000),
+    signal: requestSignal(signal, 20_000),
   })
   const json = await parseJsonResponse(res, 'Request presigned media upload URL')
   const data = json?.data || json
@@ -274,7 +289,9 @@ export async function prepareMediaUpload({
     publicUrl: data.url,
     mediaType: data.media_type || contentType.split('/')[0],
     contentType: data.content_type || contentType,
-    expiresInSeconds: data.expires_in || 72000,
+    uploadExpiresInSeconds: data.upload_expires_in ?? (contentType.startsWith('video/') ? 1800 : 300),
+    publicExpiresInSeconds: data.expires_in ?? 72000,
+    expiresInSeconds: data.expires_in ?? 72000,
   }
 }
 
@@ -303,7 +320,7 @@ export async function uploadLocalMediaFile(filePath, {
     method: presigned.uploadMethod,
     headers: putHeaders,
     body: file.bytes,
-    signal: signal || AbortSignal.timeout(file.category === 'video' ? 180_000 : 60_000),
+    signal: requestSignal(signal, file.category === 'video' ? 180_000 : 60_000),
   })
   if (!putRes.ok) {
     const errText = await putRes.text().catch(() => '')
@@ -327,34 +344,51 @@ export async function uploadBufferToBrioiMedia(bytes, {
   fetchImpl = fetch,
   signal,
 }) {
-  const presigned = await prepareMediaUpload({
-    contentType: mimeType,
-    size: bytes.length,
-    filename,
-    apiKey,
-    baseUrl,
-    fetchImpl,
-    signal,
-  })
-  const putHeaders = { ...(presigned.uploadHeaders || {}) }
-  if (!Object.keys(putHeaders).some((k) => k.toLowerCase() === 'content-type')) {
-    putHeaders['Content-Type'] = presigned.contentType || mimeType
+  let lastErr = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      const presigned = await prepareMediaUpload({
+        contentType: mimeType,
+        size: bytes.length,
+        filename,
+        apiKey,
+        baseUrl,
+        fetchImpl,
+        signal,
+      })
+      const putHeaders = { ...(presigned.uploadHeaders || {}) }
+      if (!Object.keys(putHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        putHeaders['Content-Type'] = presigned.contentType || mimeType
+      }
+      const putRes = await fetchImpl(presigned.uploadUrl, {
+        method: presigned.uploadMethod,
+        headers: putHeaders,
+        body: bytes,
+        signal: requestSignal(signal, 90_000),
+      })
+      if (!putRes.ok) {
+        const errText = await putRes.text().catch(() => '')
+        const err = new Error(`Upload generated media failed (HTTP ${putRes.status}): ${sanitizeErrorText(errText)}`)
+        err.status = putRes.status
+        throw err
+      }
+      return {
+        url: presigned.publicUrl,
+        mimeType: presigned.contentType || mimeType,
+        expiresInSeconds: presigned.expiresInSeconds,
+      }
+    } catch (err) {
+      lastErr = err
+      const retryable = err?.status === 502 || err?.status === 503 || err?.status === 504 || isTransientNetworkError(err)
+      if (attempt === 0 && retryable && !signal?.aborted) {
+        await sleep(500, undefined, { signal }).catch(() => {})
+        continue
+      }
+      throw err
+    }
   }
-  const putRes = await fetchImpl(presigned.uploadUrl, {
-    method: presigned.uploadMethod,
-    headers: putHeaders,
-    body: bytes,
-    signal: signal || AbortSignal.timeout(45_000),
-  })
-  if (!putRes.ok) {
-    const errText = await putRes.text().catch(() => '')
-    throw new Error(`Upload generated media failed (HTTP ${putRes.status}): ${sanitizeErrorText(errText)}`)
-  }
-  return {
-    url: presigned.publicUrl,
-    mimeType: presigned.contentType || mimeType,
-    expiresInSeconds: presigned.expiresInSeconds,
-  }
+  throw lastErr
 }
 
 export async function downloadMediaUrl(rawUrl, {
@@ -380,29 +414,46 @@ export async function downloadMediaUrl(rawUrl, {
       // Ignore malformed baseUrl
     }
   }
-  const res = await fetchImpl(target.toString(), {
-    method: 'GET',
-    headers,
-    redirect: enforcePublicHttps ? 'manual' : 'follow',
-    signal: signal || AbortSignal.timeout(timeoutMs),
-  })
-  if (enforcePublicHttps && res.status >= 300 && res.status < 400) {
-    throw new Error('Redirects are not allowed for remote reference URLs; pass the direct HTTPS image URL')
+  let lastErr = null
+  for (let attempt = 0; attempt < 2; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      const res = await fetchImpl(target.toString(), {
+        method: 'GET',
+        headers,
+        redirect: enforcePublicHttps ? 'manual' : 'follow',
+        signal: requestSignal(signal, timeoutMs),
+      })
+      if (enforcePublicHttps && res.status >= 300 && res.status < 400) {
+        throw new Error('Redirects are not allowed for remote reference URLs; pass the direct HTTPS image URL')
+      }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '')
+        const err = new Error(`Media download failed (HTTP ${res.status}): ${sanitizeErrorText(errText)}`)
+        err.status = res.status
+        throw err
+      }
+      const cl = Number(res.headers.get('content-length') || 0)
+      if (enforcePublicHttps && cl > MAX_REMOTE_DOWNLOAD_BYTES) {
+        throw new Error('Remote reference file exceeds 25 MiB limit')
+      }
+      const bytes = Buffer.from(await res.arrayBuffer())
+      if (enforcePublicHttps && bytes.length > MAX_REMOTE_DOWNLOAD_BYTES) {
+        throw new Error('Remote reference file exceeds 25 MiB limit')
+      }
+      const contentType = res.headers.get('content-type') || ''
+      return { bytes, contentType }
+    } catch (err) {
+      lastErr = err
+      const retryable = err?.status === 502 || err?.status === 503 || err?.status === 504 || isTransientNetworkError(err)
+      if (attempt === 0 && retryable && !signal?.aborted) {
+        await sleep(600, undefined, { signal }).catch(() => {})
+        continue
+      }
+      throw err
+    }
   }
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '')
-    throw new Error(`Media download failed (HTTP ${res.status}): ${sanitizeErrorText(errText)}`)
-  }
-  const cl = Number(res.headers.get('content-length') || 0)
-  if (enforcePublicHttps && cl > MAX_REMOTE_DOWNLOAD_BYTES) {
-    throw new Error('Remote reference file exceeds 25 MiB limit')
-  }
-  const bytes = Buffer.from(await res.arrayBuffer())
-  if (enforcePublicHttps && bytes.length > MAX_REMOTE_DOWNLOAD_BYTES) {
-    throw new Error('Remote reference file exceeds 25 MiB limit')
-  }
-  const contentType = res.headers.get('content-type') || ''
-  return { bytes, contentType }
+  throw lastErr
 }
 
 export function extractGeminiImages(responseJson) {
@@ -457,8 +508,11 @@ export function buildImageSubmission(spec, params, { refUrls = [], inlineRefs = 
     for (const item of inlineRefs) {
       parts.push({ inlineData: { mimeType: item.mimeType, data: item.base64 } })
     }
-    for (const url of refUrls) {
-      parts.push({ fileData: { mimeType: 'image/png', fileUri: url } })
+    for (const ref of refUrls) {
+      const fileUri = typeof ref === 'string' ? ref : ref.url
+      const mimeType = ref.mimeType || inferReferenceMime(fileUri)
+      if (!mimeType?.startsWith('image/')) throw new Error('Provide {url, mimeType} for image URLs without a known image extension.')
+      parts.push({ fileData: { mimeType, fileUri } })
     }
     return {
       mode: 'gemini_sync',
@@ -560,6 +614,36 @@ export function buildImageSubmission(spec, params, { refUrls = [], inlineRefs = 
   }
 }
 
+export function referenceType(input) {
+  if (typeof input === 'object' && input.type) return input.type
+  const type = inferReferenceMime(input)?.split('/')[0]
+  if (!type) throw new Error('Reference type unknown. Provide {url, type} with image, video or audio.')
+  return type
+}
+
+export function videoParams(spec, params) {
+  const duration = params.duration ?? spec.defaultDuration ?? 5
+  const raw = params.resolution || spec.defaultResolution || '720p'
+  const resolution = spec.resolutions?.find(r => r.toLowerCase() === raw.toLowerCase()) || raw
+  const aspect_ratio = params.aspect_ratio || spec.defaultAspectRatio || '16:9'
+  const refs = params.reference_files || []
+  const types = refs.map(referenceType)
+  const frames = params.first_frame || params.last_frame
+  if (duration < spec.minDuration || duration > spec.maxDuration) {
+    throw new Error(spec.id + ' requires ' + spec.minDuration + '–' + spec.maxDuration + ' seconds')
+  }
+  if (spec.resolutions && !spec.resolutions.includes(resolution)) throw new Error('Supported resolutions: ' + spec.resolutions.join(', '))
+  if (spec.aspectRatios && !spec.aspectRatios.includes(aspect_ratio)) throw new Error('Supported ratios: ' + spec.aspectRatios.join(', '))
+  if (spec.id === 'minimax-h3' && resolution === '2k' && (duration < 4 || aspect_ratio === 'adaptive')) throw new Error('MiniMax H3 2K requires >=4s and a fixed ratio')
+  if (aspect_ratio === 'adaptive' && !frames && !types.some(t => t !== 'audio')) throw new Error('Adaptive ratio requires a visual reference')
+  if (frames && spec.supportsFirstLastFrame === false && !spec.supportsFirstFrameOnly) throw new Error('This model has no strict frames. Use reference_files.')
+  if (params.last_frame && spec.supportsFirstFrameOnly) throw new Error('Only first_frame is supported')
+  if (types.includes('video') && spec.supportsRefVideo === false) throw new Error('Video references are not supported')
+  if (types.includes('audio') && spec.supportsRefAudio === false) throw new Error('Audio references are not supported')
+  if (spec.id.startsWith('wan3.0-') && ((frames && refs.length) || (params.last_frame && !params.first_frame))) throw new Error('Wan requires first_frame before last_frame. Do not mix frames with references.')
+  return { ...params, duration, resolution, aspect_ratio, has_reference_video: types.includes('video') }
+}
+
 export function buildVideoSubmission(spec, params, { uploadedRefs = [], baseUrl = getBaseUrl() } = {}) {
   const prompt = String(params.prompt || '').trim()
   if (!prompt) throw new Error('prompt cannot be empty')
@@ -635,6 +719,16 @@ export function buildVideoSubmission(spec, params, { uploadedRefs = [], baseUrl 
       return entry
     })
   }
+  if (spec.id.startsWith('wan3.0-') || spec.id === 'minimax-h3') {
+    body.ratio = body.aspect_ratio
+    delete body.aspect_ratio
+    body.resolution = resolution.toUpperCase()
+    if (spec.id.startsWith('wan3.0-') && body.ref) {
+      body.media = body.ref.map(r => ({ type: r.role || 'reference_' + r.type, url: r.url }))
+      delete body.ref
+    }
+  }
+  if (spec.id === 'minimax-h3-max-turbo' && uploadedRefs.some(r => r.role)) delete body.aspect_ratio
   if (spec.id === 'pixverse-v7' && typeof params.generate_audio === 'boolean') body.generate_audio = params.generate_audio
   if ((spec.id === 'happywan' || spec.id === 'happywan-prime') && typeof params.generate_audio === 'boolean') body.audio = params.generate_audio
   if (spec.id === 'muse-video-2.0') {
@@ -645,6 +739,11 @@ export function buildVideoSubmission(spec, params, { uploadedRefs = [], baseUrl 
   return { url: `${baseUrl}/v1/videos`, taskPrefix: 'vid', body }
 }
 
+function requestSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  return signal ? AbortSignal.any([signal, timeout]) : timeout
+}
+
 export async function submitAndPollImage(spec, params, {
   apiKey,
   baseUrl = getBaseUrl(),
@@ -652,6 +751,7 @@ export async function submitAndPollImage(spec, params, {
   allowLocalFiles = false,
   pollTimeoutMs = 90_000,
   pollIntervalMs = 2500,
+  syncTimeoutMs = getSyncImageTimeoutMs(),
   signal,
 }) {
   const sourcePaths = Array.isArray(params.source_paths) ? params.source_paths : []
@@ -665,18 +765,37 @@ export async function submitAndPollImage(spec, params, {
     Array.isArray(spec.requiresInlineRefForSizes) &&
     spec.requiresInlineRefForSizes.map((s) => s.toUpperCase()).includes(sizeUpper)
 
-  const refUrls = [...sourceUrls]
+  const refUrls = sourceUrls.map(ref => spec.protocol === 'gemini_sync' ? ref : ref.url || ref)
   const inlineRefs = []
 
   if (spec.protocol === 'gemini_sync') {
     for (const p of sourcePaths) {
       const local = await readLocalMediaFile(p, { allowedCategories: ['image'] })
-      inlineRefs.push({ mimeType: local.mimeType, base64: local.bytes.toString('base64') })
+      if (mustInlineForGemini) {
+        inlineRefs.push({ mimeType: local.mimeType, base64: local.bytes.toString('base64') })
+      } else {
+        // Upload local references via free /v1/media/upload (HK direct upload) for 1K/2K/4K instead of pushing multi-MB base64 POST bodies through ALB.
+        try {
+          const uploaded = await uploadBufferToBrioiMedia(local.bytes, {
+            mimeType: local.mimeType,
+            filename: local.filename,
+            apiKey,
+            baseUrl,
+            fetchImpl,
+            signal,
+          })
+          refUrls.push({ url: uploaded.url, mimeType: uploaded.mimeType || local.mimeType })
+        } catch (err) {
+          if (signal?.aborted) throw err
+          // Graceful fallback to inlineData if /v1/media/upload is temporarily unavailable.
+          inlineRefs.push({ mimeType: local.mimeType, base64: local.bytes.toString('base64') })
+        }
+      }
     }
     if (mustInlineForGemini && refUrls.length > 0) {
       const converted = refUrls.splice(0, refUrls.length)
       for (const u of converted) {
-        const dl = await downloadMediaUrl(u, { apiKey, baseUrl, fetchImpl, enforcePublicHttps: !allowLocalFiles, signal })
+        const dl = await downloadMediaUrl(u.url || u, { apiKey, baseUrl, fetchImpl, enforcePublicHttps: !allowLocalFiles, signal })
         const mime = detectMimeFromBuffer(dl.bytes) || dl.contentType.split(';')[0].trim() || 'image/png'
         inlineRefs.push({ mimeType: mime, base64: dl.bytes.toString('base64') })
       }
@@ -689,11 +808,17 @@ export async function submitAndPollImage(spec, params, {
   }
 
   const sub = buildImageSubmission(spec, params, { refUrls, inlineRefs, baseUrl })
+  signal?.throwIfAborted()
+  const reqHeaders = getGatewayHeaders(apiKey, {
+    'Content-Type': 'application/json',
+    // Preserve exact Content-Length & avoid proxy gzip buffering on incompressible 8-18 MB base64 JSON responses.
+    ...(sub.mode === 'gemini_sync' ? { 'Accept-Encoding': 'identity' } : {}),
+  })
   const res = await fetchImpl(sub.url, {
     method: 'POST',
-    headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
+    headers: reqHeaders,
     body: JSON.stringify(sub.body),
-    signal: signal || AbortSignal.timeout(Math.max(pollTimeoutMs, 110_000)),
+    signal: requestSignal(signal, sub.mode === 'gemini_sync' ? syncTimeoutMs : 35_000),
   })
   const json = await parseJsonResponse(res, `Submit image generation (${spec.id})`)
 
@@ -715,9 +840,15 @@ export async function submitAndPollImage(spec, params, {
   const deadline = Date.now() + pollTimeoutMs
   while (Date.now() < deadline) {
     if (signal?.aborted) return { status: 'pending', taskId: fullTaskId, items: [] }
-    await new Promise((r) => setTimeout(r, pollIntervalMs))
-    const polled = await queryMediaTask(fullTaskId, { apiKey, baseUrl, fetchImpl, signal })
-    if (polled.status === 'completed' || polled.status === 'failed') return polled
+    try {
+      await sleep(Math.min(pollIntervalMs, deadline - Date.now()), undefined, { signal })
+    } catch { break }
+    if (signal?.aborted) break
+    // Never lose an accepted ID just because its status endpoint is slow.
+    try {
+      const polled = await queryMediaTask(fullTaskId, { apiKey, baseUrl, fetchImpl, signal: requestSignal(signal, 3000) })
+      if (polled.status !== 'pending') return polled
+    } catch { break }
   }
   return { status: 'pending', taskId: fullTaskId, items: [] }
 }
@@ -731,15 +862,10 @@ export async function submitVideoTask(spec, params, {
 }) {
   const uploadedRefs = []
   async function addRef(input, role = '') {
-    const raw = String(input || '').trim()
+    const raw = String(input?.url || input || '').trim()
     if (!raw) return
     if (/^https?:\/\//i.test(raw)) {
-      const lower = raw.toLowerCase()
-      const type = /\.(mp4|mov|webm)(\?|$)/.test(lower)
-        ? 'video'
-        : /\.(mp3|wav|m4a|aac|ogg)(\?|$)/.test(lower)
-          ? 'audio'
-          : 'image'
+      const type = role ? 'image' : referenceType(input)
       uploadedRefs.push({ type, url: raw, ...(role ? { role } : {}) })
       return
     }
@@ -757,11 +883,12 @@ export async function submitVideoTask(spec, params, {
   }
 
   const sub = buildVideoSubmission(spec, params, { uploadedRefs, baseUrl })
+  signal?.throwIfAborted()
   const res = await fetchImpl(sub.url, {
     method: 'POST',
     headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(sub.body),
-    signal: signal || AbortSignal.timeout(45_000),
+    signal: requestSignal(signal, 45_000),
   })
   const json = await parseJsonResponse(res, `Submit video task (${spec.id})`)
   const rawTaskId = json?.id || json?.task_id || json?.data?.id
@@ -786,7 +913,7 @@ export async function finalizeVideoTask(taskIdInput, {
     method: 'POST',
     headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify({ resolution: '1080p' }),
-    signal: signal || AbortSignal.timeout(30_000),
+    signal: requestSignal(signal, 30_000),
   })
   const json = await parseJsonResponse(res, 'Finalize 480p draft to 1080p')
   const newRawId = json?.id || json?.task_id
@@ -822,7 +949,7 @@ export async function submitAudioGeneration(params, {
       method: 'POST',
       headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
-      signal: signal || AbortSignal.timeout(60_000),
+      signal: requestSignal(signal, 60_000),
     })
     const json = await parseJsonResponse(res, `Synthesize speech (${model})`)
     const parts = json?.candidates?.[0]?.content?.parts || []
@@ -852,18 +979,23 @@ export async function submitAudioGeneration(params, {
   const body = { model: 'seed-audio-1.5', output_format: String(params.output_format || 'mp3') }
   if (prompt) body.prompt = prompt
   if (params.mode) body.mode = String(params.mode)
+  if (params.mode === 'dubbing_video') body.dubbing_config = params.dubbing_config
   if (params.duration) body.duration = Number(params.duration)
   if (Array.isArray(params.audio_urls) && params.audio_urls.length > 0) {
     body.audio_urls = await Promise.all(params.audio_urls.map(resolveRefUrl))
   }
   if (params.image_url) body.image_url = await resolveRefUrl(params.image_url)
-  if (params.video_url) body.video_url = await resolveRefUrl(params.video_url)
+  if (params.mode === 'dubbing_video') {
+    body.content = [{ type: 'video_url', role: 'dubbing_video', video_url: { url: await resolveRefUrl(params.video_url) } }]
+    delete body.prompt
+  } else if (params.video_url) body.video_url = await resolveRefUrl(params.video_url)
+  signal?.throwIfAborted()
 
   const res = await fetchImpl(`${baseUrl}/v1/audios/generations`, {
     method: 'POST',
     headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
-    signal: signal || AbortSignal.timeout(45_000),
+    signal: requestSignal(signal, 45_000),
   })
   const json = await parseJsonResponse(res, 'Submit Seed Audio 1.5 task')
   const rawTaskId = json?.id || json?.task_id || json?.data?.id
@@ -909,7 +1041,7 @@ export async function sendChatMessage(params, {
     method: 'POST',
     headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
-    signal: signal || AbortSignal.timeout(90_000),
+    signal: requestSignal(signal, 90_000),
   })
   const json = await parseJsonResponse(res, `Test chat (${model})`)
   const latencyMs = Date.now() - startedAt
@@ -939,13 +1071,14 @@ export async function queryMediaTask(taskIdInput, {
     const res = await fetchImpl(`${baseUrl}/v1/audios/generations/${encodeURIComponent(rawId)}`, {
       method: 'GET',
       headers: getGatewayHeaders(apiKey),
-      signal: signal || AbortSignal.timeout(30_000),
+      signal: requestSignal(signal, 30_000),
     })
     const json = await parseJsonResponse(res, `Query audio task (${fullTaskId})`)
     const statusLower = String(json?.status || '').toLowerCase()
     if (statusLower === 'succeeded' || statusLower === 'completed' || statusLower === 'success') {
       const audios = Array.isArray(json?.result?.audios) ? json.result.audios : Array.isArray(json?.audios) ? json.audios : []
       const items = audios.map((a) => ({ kind: 'audio_url', url: typeof a === 'string' ? a : a?.url, duration: a?.duration ?? null })).filter((i) => i.url)
+      if (!items.length) return { status: 'delivery_failed', kind: 'audio', rawStatus: json.status, taskId: fullTaskId, error: 'No audio URL returned', items: [] }
       return { status: 'completed', kind: 'audio', taskId: fullTaskId, rawStatus: json?.status, cost: json?.cost ?? null, items }
     }
     if (statusLower === 'failed' || statusLower === 'failure' || statusLower === 'error' || statusLower === 'cancelled') {
@@ -959,14 +1092,14 @@ export async function queryMediaTask(taskIdInput, {
     const res = await fetchImpl(`${baseUrl}/api/v3/contents/generations/tasks/${encodeURIComponent(rawId)}`, {
       method: 'GET',
       headers: getGatewayHeaders(apiKey),
-      signal: signal || AbortSignal.timeout(30_000),
+      signal: requestSignal(signal, 30_000),
     })
     const json = await parseJsonResponse(res, `Query Seedance task (${fullTaskId})`)
     const statusLower = String(json?.status || '').toLowerCase()
     if (statusLower === 'succeeded' || statusLower === 'completed' || statusLower === 'success') {
       const videoUrl = json?.content?.video_url || json?.metadata?.url || json?.result_url || ''
       if (!videoUrl) {
-        return { status: 'failed', kind: 'video', taskId: fullTaskId, rawStatus: json?.status, error: 'Task succeeded but video_url missing', items: [] }
+        return { status: 'delivery_failed', kind: 'video', taskId: fullTaskId, rawStatus: json?.status, error: 'Task succeeded but video_url missing', items: [] }
       }
       return { status: 'completed', kind: 'video', taskId: fullTaskId, rawStatus: json?.status, cost: json?.cost ?? null, draft: null, items: [{ kind: 'video_url', url: videoUrl }] }
     }
@@ -981,15 +1114,15 @@ export async function queryMediaTask(taskIdInput, {
     const res = await fetchImpl(`${baseUrl}/v1/videos/${encodeURIComponent(rawId)}`, {
       method: 'GET',
       headers: getGatewayHeaders(apiKey),
-      signal: signal || AbortSignal.timeout(30_000),
+      signal: requestSignal(signal, 30_000),
     })
     const json = await parseJsonResponse(res, `Query video task (${fullTaskId})`)
     const statusLower = String(json?.status || '').toLowerCase()
     if (statusLower === 'completed' || statusLower === 'succeeded' || statusLower === 'success') {
       const videoUrl = json?.metadata?.url || json?.result_url || json?.url || `https://vip.brioi.com/v1/videos/${encodeURIComponent(rawId)}/content`
-      return { status: 'completed', kind: 'video', taskId: fullTaskId, rawStatus: json?.status, cost: json?.cost ?? null, draft: json?.metadata?.draft || null, items: [{ kind: 'video_url', url: videoUrl }] }
+      return { status: 'completed', kind: 'video', taskId: fullTaskId, rawStatus: json?.status, cost: json?.cost ?? null, draft: json?.metadata?.draft || null, model: json.model, duration: Number(json.duration ?? json.seconds ?? json.metadata?.duration ?? json.metadata?.draft?.duration), items: [{ kind: 'video_url', url: videoUrl }] }
     }
-    if (statusLower === 'failed' || statusLower === 'failure' || statusLower === 'error') {
+    if (statusLower === 'failed' || statusLower === 'failure' || statusLower === 'error' || statusLower === 'cancelled' || statusLower === 'expired') {
       const reason = json?.error?.message || json?.fail_reason || json?.message || 'Video task failed'
       return { status: 'failed', kind: 'video', taskId: fullTaskId, rawStatus: json?.status, error: sanitizeErrorText(reason), items: [] }
     }
@@ -1000,7 +1133,7 @@ export async function queryMediaTask(taskIdInput, {
   const res = await fetchImpl(`${baseUrl}/v1/images/async/${route}/${encodeURIComponent(rawId)}`, {
     method: 'GET',
     headers: getGatewayHeaders(apiKey),
-    signal: signal || AbortSignal.timeout(30_000),
+    signal: requestSignal(signal, 30_000),
   })
   const json = await parseJsonResponse(res, `Query image task (${fullTaskId})`)
   const statusUpper = String(json?.status || '').toUpperCase()
@@ -1013,7 +1146,7 @@ export async function queryMediaTask(taskIdInput, {
       else if (img && typeof img.b64_json === 'string' && img.b64_json.trim()) items.push({ kind: 'inline', data: img.b64_json.trim(), mimeType: 'image/png' })
     }
     if (items.length === 0) {
-      return { status: 'failed', kind: 'image', taskId: fullTaskId, error: 'Task succeeded but no image URL returned', items: [] }
+      return { status: 'delivery_failed', kind: 'image', taskId: fullTaskId, rawStatus: json.status, error: 'Task succeeded but no image URL returned', items: [] }
     }
     return { status: 'completed', kind: 'image', taskId: fullTaskId, items }
   }

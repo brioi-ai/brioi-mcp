@@ -57,7 +57,7 @@ async function fetchJsonCached(slot, url, ttlMs, { fetchImpl = fetch, timeoutMs 
       // Fallback to stale cache or bundled snapshot below
     }
   }
-  if (slot.value) return slot.value
+  if (slot.value) return slot === cache.pricing ? { ...slot.value, stale: true } : slot.value
   if (fallback !== null) {
     slot.value = fallback
     slot.expiresAt = now + Math.min(ttlMs, 60_000)
@@ -89,6 +89,11 @@ export async function loadMediaCatalog({
     fallback: bundledMediaCatalog,
   })
   if (!loaded || !Array.isArray(loaded.models)) return bundledMediaCatalog
+  // During a rolling release keep corrected contracts until the site catches up.
+  if ((loaded.revision || 0) < bundledMediaCatalog.revision) {
+    const byId = new Map(bundledMediaCatalog.models.map(m => [m.id, m]))
+    return { ...loaded, models: [...bundledMediaCatalog.models, ...loaded.models.filter(m => !byId.has(m.id))] }
+  }
   const seen = new Set(loaded.models.map((m) => String(m?.id || '').toLowerCase()))
   const extraBundled = (bundledMediaCatalog.models || []).filter((m) => !seen.has(String(m?.id || '').toLowerCase()))
   if (extraBundled.length === 0) return loaded
@@ -138,7 +143,7 @@ export async function loadDocMarkdown(slug, lang = 'zh', {
   const value = {
     slug: cleanSlug,
     lang: lang === 'en' ? 'en' : 'zh',
-    url: lang === 'en' ? `${base}/en/docs/${cleanSlug}/` : `${base}/docs/${cleanSlug}/`,
+    url: url.slice(0, -3).replace(/\/quickstart$/, '') + '/',
     markdownUrl: url,
     markdown,
   }
@@ -166,15 +171,19 @@ export function findPricingModel(pricingData, query) {
   const exact = models.find((m) => String(m.id || '').toLowerCase() === raw)
   if (exact) return exact
   const norm = normalizeToken(raw)
-  const byNorm = models.find((m) => normalizeToken(m.id) === norm || normalizeToken(m.name) === norm)
-  if (byNorm) return byNorm
-  return models.find((m) => {
-    const hay = `${m.id || ''} ${m.name || ''} ${m.noteZh || ''} ${m.noteEn || ''}`.toLowerCase()
-    return hay.includes(raw)
-  }) || null
+  const candidates = models.filter(m => normalizeToken(m.id) === norm || normalizeToken(m.name) === norm)
+  return candidates.length === 1 ? candidates[0] : null
 }
 
-export function searchPricingModels(pricingData, { query = '', category = 'all', vendor = '', limit = 20 } = {}) {
+export function resolveQuote(pricingData, catalog, query, kind) {
+  const spec = resolveMediaSpec(catalog, query, kind, pricingData)
+  const model = spec
+    ? pricingData?.models?.find(m => m.id === spec.id)
+    : findPricingModel(pricingData, query)
+  return { spec, model: model || null }
+}
+
+export function searchPricingModels(pricingData, { query = '', category = 'all', vendor = '', limit = 20 } = {}, mediaCatalog = null) {
   const models = Array.isArray(pricingData?.models) ? pricingData.models : []
   const cat = String(category || 'all').toLowerCase()
   const ven = String(vendor || '').trim().toLowerCase()
@@ -182,10 +191,11 @@ export function searchPricingModels(pricingData, { query = '', category = 'all',
 
   const scored = []
   for (const m of models) {
-    const mCat = String(m.category || '').toLowerCase()
+    const kind = mediaCatalog?.models?.find(spec => spec.id === m.id)?.kind
+    const mCat = kind || (m.supportedProtocols?.includes('openai-video') ? 'video' : m.category)
     if (cat !== 'all') {
       if (cat === 'audio' || cat === 'tts') {
-        const isAudio = mCat === 'multimodal' || /audio|tts|speech/i.test(`${m.id} ${m.name}`)
+        const isAudio = mCat === 'audio' || (mCat !== 'video' && (m.supportedProtocols?.includes('audio-generation') || /audio|tts|speech/i.test(`${m.id} ${m.name}`)))
         if (!isAudio) continue
       } else if (cat === 'llm' || cat === 'chat' || cat === 'text') {
         if (mCat !== 'language') continue
@@ -266,15 +276,16 @@ export function resolveMediaSpec(mediaCatalog, modelInput, kind, pricingData = n
     }
   }
 
-  // 3. Exact normalized ID, title, or explicit alias match in media-catalog.json (never fuzzy substring across different billing models!)
+  // Resolve titles across the entire catalog before considering any aliases.
   const norm = normalizeToken(raw)
-  for (const m of list) {
-    if (normalizeToken(m.id) === norm || normalizeToken(m.title) === norm) return m
-    for (const alias of m.aliases || []) {
-      if (normalizeToken(alias) === norm) return m
-    }
+  const unique = matches => {
+    if (matches.length > 1) throw new Error('Ambiguous model. Specify one of: ' + matches.map(m => m.id).join(', '))
+    return matches[0]
   }
-  return null
+  return unique(list.filter(m => normalizeToken(m.id) === norm))
+    || unique(list.filter(m => normalizeToken(m.title) === norm))
+    || unique(list.filter(m => m.aliases?.some(alias => normalizeToken(alias) === norm)))
+    || null
 }
 
 export function searchDocsEntries(entries, query, { limit = 8 } = {}) {

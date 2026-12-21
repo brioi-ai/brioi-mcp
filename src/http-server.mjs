@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
@@ -6,6 +7,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { fetchTokenUsage, getBaseUrl, sanitizeErrorText } from './brioi-client.mjs'
 import { OAuthStore } from './oauth.mjs'
 import { createBrioiMcpServer, SERVER_VERSION } from './server.mjs'
+import { SyncJobManager } from './sync-jobs.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = join(__dirname, '..', 'public')
@@ -103,11 +105,22 @@ export function createBrioiHttpApp({
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
   verifyKeyOnline = true,
+  syncWaitMs,
+  syncTimeoutMs,
 } = {}) {
   const cleanOrigin = publicOrigin.replace(/\/+$/, '')
   const store = new OAuthStore({ dbPath, secret: oauthSecret })
+  const syncJobs = new SyncJobManager(store.db)
+  const rawClose = store.close.bind(store)
+  store.close = () => {
+    syncJobs.close()
+    rawClose()
+  }
   const cleanupTimer = setInterval(() => {
-    try { store.cleanupExpired() } catch {}
+    try {
+      store.cleanupExpired()
+      syncJobs.cleanupExpired()
+    } catch {}
   }, 15 * 60 * 1000)
   cleanupTimer.unref()
 
@@ -137,6 +150,10 @@ export function createBrioiHttpApp({
   const installSh = readScriptAsset('install.sh')
   const installPs1 = readScriptAsset('install.ps1')
 
+  // Each POST owns a separate SDK transport. Route cancellation across requests
+  // only within this worker and credential, without retaining bearer strings.
+  const inFlight = new Map()
+
   async function handleMcp(req, res, { mode, apiKey }) {
     const cors = getCorsHeaders(req)
     for (const [k, v] of Object.entries(cors)) res.setHeader(k, v)
@@ -161,11 +178,39 @@ export function createBrioiHttpApp({
       }, cors)
     }
 
+    let controller
+    if (mode === 'remote' && parsedBody?.jsonrpc === '2.0') {
+      const cancel = parsedBody.method === 'notifications/cancelled'
+      const id = cancel ? parsedBody.params?.requestId : parsedBody.id
+      if ((cancel || parsedBody.method === 'tools/call') && ['number', 'string'].includes(typeof id)) {
+        const scope = createHash('sha256').update(parseBearer(req)).digest('hex')
+        const key = JSON.stringify([scope, req.headers['mcp-session-id'] || '', id])
+        if (cancel) {
+          inFlight.get(key)?.abort()
+          res.writeHead(202)
+          return res.end()
+        }
+        if (inFlight.has(key)) {
+          return sendJson(res, 409, { jsonrpc: '2.0', id, error: { code: -32600, message: 'Request ID already in use.' } }, cors)
+        }
+        controller = new AbortController()
+        inFlight.set(key, controller)
+        res.once('close', () => {
+          inFlight.delete(key)
+          if (!res.writableEnded) controller.abort()
+        })
+      }
+    }
+
     const mcpServer = createBrioiMcpServer({
+      signal: controller?.signal,
       mode,
       apiKey,
       baseUrl,
       fetchImpl,
+      syncJobs: mode === 'remote' ? syncJobs : null,
+      syncWaitMs,
+      syncTimeoutMs,
     })
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -404,7 +449,10 @@ export function createBrioiHttpApp({
     }
   })
 
-  return { server, store }
+  server.requestTimeout = 360_000
+  server.headersTimeout = 65_000
+
+  return { server, store, syncJobs }
 }
 
 // Run standalone when invoked directly

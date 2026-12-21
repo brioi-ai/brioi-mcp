@@ -1,16 +1,18 @@
 import { isAbsolute, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import {
+  assertSafeRemoteUrl,
   buildMediaViewUrl,
   downloadMediaUrl,
   fetchAvailableModelIds,
   fetchTokenUsage,
-  finalizeVideoTask,
+  videoParams,
   getBaseUrl,
+  getSyncImageTimeoutMs,
   loadLocalApiKey,
   prepareMediaUpload,
-  queryMediaTask,
   sanitizeErrorText,
   sendChatMessage,
   submitAndPollImage,
@@ -19,19 +21,20 @@ import {
   uploadBufferToBrioiMedia,
 } from './brioi-client.mjs'
 import {
-  findPricingModel,
+  resolveQuote,
   loadDocMarkdown,
   loadDocsIndex,
   loadMediaCatalog,
   loadPricing,
   loadServiceStatus,
-  resolveMediaSpec,
   searchDocsEntries,
   searchPricingModels,
 } from './catalog.mjs'
-import { checkWalletGuardrail, estimateModelCost } from './estimator.mjs'
+import { quoteForRequest } from './estimator.mjs'
+import { enforceBudget, finalizeDraft, imageBatch, result as jobResult, waitForTask } from './jobs.mjs'
 import { GALLERY_RESOURCE_URI, registerGalleryResource } from './gallery.mjs'
 import {
+  inferReferenceMime,
   buildLocalImageMarkdown,
   getMediaDir,
   openSavedMedia,
@@ -41,7 +44,7 @@ import {
 } from './media-store.mjs'
 
 export const SERVER_NAME = 'brioi-mcp'
-export const SERVER_VERSION = '1.0.1'
+export const SERVER_VERSION = '1.0.3'
 
 function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
   const header = Buffer.alloc(44)
@@ -68,9 +71,10 @@ const SERVER_INSTRUCTIONS = [
   'Workflow rules:',
   '1. Always call search_models or get_model to inspect live model IDs, parameters, and current pricing instead of guessing from memory.',
   '2. Before paid video or high-resolution image jobs, call estimate_cost (or pass dry_run: true) and confirm the estimated budget with the user. High-cost requests require confirm_high_cost: true.',
-  '3. Video and audio jobs are asynchronous and may take 30s-5m. Submit with generate_video/generate_audio and follow up with get_task(task_id, wait_seconds). Failed async tasks are automatically refunded in full.',
-  '4. For local reference images/videos/audio in remote HTTP mode, call prepare_upload to get a free presigned PUT upload_url (valid 20h, works even at 0 balance), upload the file, and pass the resulting publicUrl.',
-  '5. Do not claim mainland China direct routing or bypasses in public copy; describe Brioi as a multi-node high-availability AI API gateway.',
+  '3. Video and Seed Audio jobs are asynchronous and may take 30s-5m. Submit with generate_video/generate_audio and follow up with get_task(task_id, wait_seconds). Check billing separately if a result is unavailable.',
+  '4. For local reference images/videos/audio in remote HTTP mode, call prepare_upload to get a free presigned PUT uploadUrl (images/audio 5 min, video 30 min, publicUrl 20h), upload the file, and pass the resulting publicUrl.',
+  '5. Poll pendingTaskIds with get_task. Never regenerate a whole partial batch or assume cancellation refunded accepted tasks. max_cost_usd applies to estimated usage only.',
+  '6. Do not claim mainland China direct routing or bypasses in public copy; describe Brioi as a multi-node high-availability AI API gateway.',
 ].join('\n')
 
 function jsonText(obj) {
@@ -116,7 +120,11 @@ export function createBrioiMcpServer(options = {}) {
   const resolveBaseUrl = () => options.baseUrl || getBaseUrl()
   const openMediaImpl = options.openMediaImpl || openSavedMedia
   const pollIntervalMs = options.pollIntervalMs ?? 2500
-  const maxRemoteWaitSec = options.maxRemoteWaitSec ?? 55
+  const syncJobs = options.syncJobs || null
+  const syncTimeoutMs = options.syncTimeoutMs ?? getSyncImageTimeoutMs()
+  const rawSyncWait = Number(options.syncWaitMs ?? process.env.MCP_SYNC_IMAGE_WAIT_MS)
+  const syncWaitMs = Number.isFinite(rawSyncWait) && rawSyncWait >= 0 ? rawSyncWait : 40_000
+  const signalFor = extra => options.signal ? AbortSignal.any([options.signal, extra.signal]) : extra.signal
 
   const getOptionalKey = () => {
     if (options.apiKey !== undefined) return String(options.apiKey || '').trim()
@@ -172,7 +180,7 @@ export function createBrioiMcpServer(options = {}) {
         if (key && !isPublicOnly) {
           enabledIds = await fetchAvailableModelIds({ apiKey: key, baseUrl: resolveBaseUrl(), fetchImpl }).catch(() => null)
         }
-        const matched = searchPricingModels(pricingData, { query, category, vendor, limit })
+        const matched = searchPricingModels(pricingData, { query, category, vendor, limit }, mediaCatalog)
         const mediaById = new Map((mediaCatalog.models || []).map((m) => [m.id.toLowerCase(), m]))
         const rows = matched.models.map((m) => {
           const media = mediaById.get(String(m.id || '').toLowerCase())
@@ -180,7 +188,7 @@ export function createBrioiMcpServer(options = {}) {
             id: m.id,
             name: m.name,
             vendor: m.vendor,
-            category: m.category,
+            category: media?.kind || (m.supportedProtocols?.includes('audio-generation') || /-tts$/.test(m.id) ? 'audio' : m.category),
             billing: m.billing,
             priceEn: m.displayEn || null,
             priceZh: m.displayZh || null,
@@ -226,8 +234,7 @@ export function createBrioiMcpServer(options = {}) {
           loadPricing({ fetchImpl }),
           loadMediaCatalog({ fetchImpl }),
         ])
-        const pModel = findPricingModel(pricingData, model)
-        const mSpec = resolveMediaSpec(mediaCatalog, model, undefined, pricingData)
+        const { model: pModel, spec: mSpec } = resolveQuote(pricingData, mediaCatalog, model)
         if (!pModel && !mSpec) {
           const suggestions = searchPricingModels(pricingData, { query: model.split(/[-_\s]/)[0], limit: 5 }).models.map((x) => x.id)
           return {
@@ -242,6 +249,7 @@ export function createBrioiMcpServer(options = {}) {
               id: pModel?.id || mSpec?.id,
               asOfDate: pricingData?.asOfDate || null,
               pricing: pModel || null,
+              pricingStale: !!pricingData?.stale,
               mediaParameters: mSpec || null,
               portraitNote: /seedance/i.test(pModel?.id || mSpec?.id || '')
                 ? 'Human portrait references on Seedance are processed automatically by the gateway without separate manual whitelisting; callers remain responsible for portrait consent and compliance.'
@@ -267,6 +275,9 @@ export function createBrioiMcpServer(options = {}) {
         resolution: z.string().max(32).optional().describe('Video resolution (e.g. 480p, 720p, 1080p, 2k, 4k) or audio mode'),
         size: z.string().max(32).optional().describe('Image size tier (e.g. 1K, 2K, 4K, 8K)'),
         count: z.number().int().min(1).max(100).optional().default(1).describe('Number of images or calls'),
+        mode: z.enum(['text_to_audio', 'reference_to_audio', 'video_reference_to_audio', 'separate_audio', 'dubbing_video']).optional(),
+        reference_count: z.number().int().min(0).max(10).optional().describe('Number of input images per call'),
+        reference_video_seconds: z.number().positive().max(360).optional().describe('Total reference video seconds per output'),
         input_tokens: z.number().int().min(0).optional().describe('LLM total input tokens'),
         cached_input_tokens: z.number().int().min(0).optional().describe('LLM prompt-cache-read input tokens'),
         output_tokens: z.number().int().min(0).optional().describe('LLM output tokens'),
@@ -275,15 +286,17 @@ export function createBrioiMcpServer(options = {}) {
     },
     async (params) => {
       try {
-        const pricingData = await loadPricing({ fetchImpl })
-        const pModel = findPricingModel(pricingData, params.model)
+        const [pricingData, mediaCatalog] = await Promise.all([loadPricing({ fetchImpl }), loadMediaCatalog({ fetchImpl })])
+        const { model: pModel, spec } = resolveQuote(pricingData, mediaCatalog, params.model)
         if (!pModel) {
           return {
             isError: true,
             content: [{ type: 'text', text: `Model "${params.model}" not found in live pricing catalog. Call search_models first.` }],
           }
         }
-        const estimate = estimateModelCost(pModel, params, pricingData?.usdExchangeRate)
+        const effective = spec?.kind === 'video' ? videoParams(spec, params) : params
+        const estimate = quoteForRequest(pricingData, pModel, spec, effective)
+        if (!(estimate?.estimatedUsd >= 0) || estimate?.estimatedUsd == null) throw new Error(estimate?.note || 'Current price unavailable.')
         return {
           content: [{
             type: 'text',
@@ -291,7 +304,7 @@ export function createBrioiMcpServer(options = {}) {
               asOfDate: pricingData?.asOfDate || null,
               usdExchangeRate: pricingData?.usdExchangeRate || 6.6667,
               ...estimate,
-              note: estimate.note || 'Estimate is based on current public starting rates; actual billed charge in vip.brioi.com/usage-logs is authoritative. Failed async tasks are refunded in full.',
+              note: estimate.note || 'Estimate is based on current public starting rates; actual billed charge in vip.brioi.com/usage-logs is authoritative. Group and usage can affect final cost.',
             }),
           }],
         }
@@ -490,7 +503,11 @@ export function createBrioiMcpServer(options = {}) {
         count: z.number().int().min(1).max(4).optional().default(1).describe('Number of images to generate (1-4)'),
         quality: z.enum(['auto', 'low', 'medium', 'high']).optional().describe('Quality level for GPT Image models'),
         output_format: z.enum(['png', 'jpeg', 'webp', 'gif']).optional().describe('Output format (gif supported on gpt-image-2.6-*)'),
-        source_urls: z.array(z.string().url()).max(10).optional().describe('Public HTTPS reference image URLs for editing/style transfer'),
+        frame_count: z.number().int().min(2).max(16).optional(),
+        frame_duration_ms: z.number().int().min(20).max(2000).optional(),
+        style: z.string().max(200).optional(),
+        negative_prompt: z.string().max(2000).optional(),
+        source_urls: z.array(z.union([z.string().url(), z.object({ url: z.string().url(), mimeType: z.enum(['image/png','image/jpeg','image/webp','image/gif']) })])).max(10).optional().describe('Public HTTPS reference image URLs for editing/style transfer'),
         source_paths: z.array(z.string()).max(10).optional().describe('Local file paths (local stdio mode only; in remote mode use prepare_upload + source_urls)'),
         dry_run: z.boolean().optional().default(false).describe('If true, validate inputs and return cost estimate without charging or submitting'),
         max_cost_usd: z.number().positive().optional().describe('Abort without charging if estimated USD cost exceeds this cap'),
@@ -505,12 +522,26 @@ export function createBrioiMcpServer(options = {}) {
           loadMediaCatalog({ fetchImpl }),
           loadPricing({ fetchImpl }),
         ])
-        const spec = resolveMediaSpec(mediaCatalog, params.model, 'image', pricingData)
+        const { spec, model: pModel } = resolveQuote(pricingData, mediaCatalog, params.model, 'image')
         if (!spec) {
           return { isError: true, content: [{ type: 'text', text: `Unknown image model "${params.model}". Call search_models(category="image") first.` }] }
         }
-        const pModel = findPricingModel(pricingData, spec.id)
-        const estimate = pModel ? estimateModelCost(pModel, params, pricingData?.usdExchangeRate) : null
+        const refs = (params.source_paths?.length || 0) + (params.source_urls?.length || 0)
+        if (!params.prompt.trim()) throw new Error('Image prompt required')
+        if (spec.protocol === 'gemini_sync' && !spec.requiresInlineRefForSizes?.includes((params.size || spec.defaultSize).toUpperCase())) {
+          for (const ref of params.source_urls || []) {
+            const mime = ref.mimeType || inferReferenceMime(ref.url || ref)
+            if (!mime?.startsWith('image/')) throw new Error('Provide {url, mimeType} for image URLs without a known image extension.')
+          }
+        }
+        if (refs > (spec.maxRefImages ?? 10)) throw new Error('Too many reference images')
+        if (!isStdio && params.source_paths?.length) throw new Error('Remote mode requires uploaded source_urls.')
+        if (params.output_format === 'gif' && !spec.id.startsWith('gpt-image-2.6-')) throw new Error('GIF requires GPT Image 2.6')
+        if ((params.frame_count || params.frame_duration_ms) && params.output_format !== 'gif') throw new Error('Frame options require GIF')
+        if (params.size && spec.sizes && !spec.sizes.some(v => v.toLowerCase() === params.size.toLowerCase()) &&
+          !(spec.protocol === 'openai_async_image' && /^\d+x\d+$/i.test(params.size))) throw new Error('Unsupported image size')
+        if (spec.protocol === 'seedream_async' && params.size && !/^(?:[12]k|\d+x\d+)$/i.test(params.size)) throw new Error('Seedream supports 1K or 2K')
+        const estimate = quoteForRequest(pricingData, pModel, spec, params)
 
         if (params.dry_run) {
           return {
@@ -527,60 +558,241 @@ export function createBrioiMcpServer(options = {}) {
           }
         }
 
-        const guard = checkWalletGuardrail({ spec, params, estimate })
-        if (guard.blocked) {
-          return { isError: true, content: [{ type: 'text', text: guard.reason }] }
+        enforceBudget(spec, params, estimate)
+        const apiKey = requireKey()
+        const baseUrl = resolveBaseUrl()
+        const reqSignal = signalFor(extra)
+        const guidance = 'Poll accepted IDs with get_task. Check unknown submissions in usage logs before retrying. Retry only unsubmitted or confirmed failed slots.'
+
+        // Hosted remote HTTP mode + sync Gemini image (e.g. Nano Banana 3):
+        // Run inside a detached server-side job so client 60s/120s MCP tool timeouts or network drops NEVER lose paid images.
+        if (!isStdio && spec.protocol === 'gemini_sync' && syncJobs) {
+          const sizeUpper = String(params.size || spec.defaultSize || '1K').toUpperCase()
+          const mustInlineForGemini = Array.isArray(spec.requiresInlineRefForSizes) &&
+            spec.requiresInlineRefForSizes.map((s) => s.toUpperCase()).includes(sizeUpper)
+          if (mustInlineForGemini) {
+            for (const ref of params.source_urls || []) {
+              await assertSafeRemoteUrl(typeof ref === 'string' ? ref : ref.url)
+            }
+          }
+          reqSignal?.throwIfAborted()
+
+          const count = Math.max(1, Number(params.count || 1))
+          const launched = []
+          const unsubmitted = []
+          for (let index = 1; index <= count; index++) {
+            if (reqSignal?.aborted) {
+              unsubmitted.push(index)
+              continue
+            }
+            const job = syncJobs.startJob({
+              apiKey,
+              model: spec.id,
+              kind: 'image',
+              runner: async () => {
+                const res = await submitAndPollImage(spec, { ...params, count: 1 }, {
+                  apiKey,
+                  baseUrl,
+                  fetchImpl,
+                  allowLocalFiles: false,
+                  pollTimeoutMs: 0,
+                  syncTimeoutMs,
+                })
+                const hostedUrls = []
+                const compactInline = []
+                const failedOutputs = []
+                for (let idx = 0; idx < res.items.length; idx++) {
+                  const item = res.items[idx]
+                  if (item.kind === 'url' && item.url) {
+                    hostedUrls.push(item.url)
+                  } else if (item.kind === 'inline' && item.data) {
+                    const bytes = Buffer.from(item.data, 'base64')
+                    const mime = item.mimeType || 'image/png'
+                    const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'png'
+                    try {
+                      const hosted = await uploadBufferToBrioiMedia(bytes, {
+                        mimeType: mime,
+                        filename: `${spec.id}-${index}-${idx + 1}.${ext}`,
+                        apiKey,
+                        baseUrl,
+                        fetchImpl,
+                      })
+                      hostedUrls.push(hosted.url)
+                    } catch {
+                      if (item.data.length > 1_600_000) failedOutputs.push(idx + 1)
+                      else compactInline.push({ type: 'image', mimeType: mime, data: item.data })
+                    }
+                  }
+                }
+                if (failedOutputs.length > 0 && hostedUrls.length === 0 && compactInline.length === 0) {
+                  return {
+                    status: 'delivery_failed',
+                    urls: hostedUrls,
+                    inlineBlocks: compactInline,
+                    error: `Failed to host generated output(s) (${failedOutputs.join(', ')}). Do not regenerate automatically.`,
+                  }
+                }
+                return {
+                  status: failedOutputs.length > 0 ? 'delivery_failed' : 'completed',
+                  urls: hostedUrls,
+                  inlineBlocks: compactInline,
+                  error: failedOutputs.length > 0 ? `Delivery failed for output(s): ${failedOutputs.join(', ')}. Do not regenerate automatically.` : null,
+                }
+              },
+            })
+            launched.push({ index, ...job })
+          }
+
+          if (syncWaitMs > 0 && launched.length > 0 && !reqSignal?.aborted) {
+            const waitController = new AbortController()
+            const waitSig = reqSignal ? AbortSignal.any([reqSignal, waitController.signal]) : waitController.signal
+            try {
+              await Promise.race([
+                Promise.allSettled(launched.map((j) => j.promise)),
+                sleep(syncWaitMs, undefined, { signal: waitSig }).catch(() => {}),
+              ])
+            } finally {
+              waitController.abort()
+            }
+          }
+
+          const slots = []
+          const urls = []
+          const inlineBlocks = []
+          const pendingTaskIds = []
+          const deliveryErrors = []
+          for (const j of launched) {
+            const snap = syncJobs.getJob(j.jobId, apiKey)
+            if (!snap || snap.status === 'pending') {
+              slots.push({ index: j.index, status: 'pending', taskId: j.jobId, outputIndexes: [] })
+              pendingTaskIds.push(j.jobId)
+              continue
+            }
+            if (snap.status === 'completed') {
+              const startIdx = urls.length + inlineBlocks.length
+              urls.push(...snap.urls)
+              inlineBlocks.push(...snap.inlineBlocks)
+              const totalAdded = snap.urls.length + snap.inlineBlocks.length
+              slots.push({
+                index: j.index,
+                status: 'completed',
+                taskId: j.jobId,
+                outputIndexes: Array.from({ length: totalAdded }, (_, k) => startIdx + k + 1),
+              })
+              continue
+            }
+            if (snap.status === 'delivery_failed') {
+              urls.push(...snap.urls)
+              inlineBlocks.push(...snap.inlineBlocks)
+              deliveryErrors.push(j.index)
+              slots.push({ index: j.index, status: 'delivery_failed', taskId: j.jobId, error: snap.error, outputIndexes: [] })
+              continue
+            }
+            slots.push({ index: j.index, status: 'failed', taskId: j.jobId, error: snap.error || 'Image generation failed', outputIndexes: [] })
+          }
+
+          const failed = slots.find((s) => s.status === 'failed')
+          const hasOutputs = urls.length > 0 || inlineBlocks.length > 0
+          const incomplete = Boolean(failed) || unsubmitted.length > 0
+          const overallStatus = deliveryErrors.length
+            ? 'delivery_failed'
+            : incomplete
+              ? 'partial'
+              : pendingTaskIds.length
+                ? 'pending'
+                : 'completed'
+
+          if (!hasOutputs && !pendingTaskIds.length) {
+            return jobResult({
+              kind: 'image',
+              model: spec.id,
+              status: deliveryErrors.length ? 'delivery_failed' : failed?.status || overallStatus,
+              slots,
+              pendingTaskIds,
+              unsubmitted,
+              deliveryErrors,
+              urls,
+              estimate,
+              error: failed?.error || slots.find((s) => s.error)?.error,
+              nextStep: guidance,
+            }, true)
+          }
+
+          const lines = []
+          if (hasOutputs) {
+            lines.push(
+              `Generated ${urls.length + inlineBlocks.length} image(s) with **${spec.id}**${estimate?.estimatedUsd ? ` (est. $${estimate.estimatedUsd} / ¥${estimate.estimatedCny})` : ''}.`,
+              ...urls.map((u, i) => {
+                const viewUrl = buildMediaViewUrl(u, mediaCatalog.mediaViewBaseUrl)
+                return `${i + 1}. Direct URL: ${u}${viewUrl ? ` | Viewer: ${viewUrl}` : ''}`
+              }),
+            )
+          } else {
+            lines.push(`Submitted ${pendingTaskIds.length} image render(s) with **${spec.id}**${estimate?.estimatedUsd ? ` (est. $${estimate.estimatedUsd} / ¥${estimate.estimatedCny})` : ''}. Still rendering on Brioi server.`)
+          }
+          if (deliveryErrors.length) lines.push('Delivery failed for output(s): ' + deliveryErrors.join(', ') + '. Do not regenerate automatically.')
+          if (incomplete) lines.push(JSON.stringify({ slots, unsubmitted }), guidance)
+          if (pendingTaskIds.length > 0) {
+            lines.push(`Still rendering task_id(s): ${pendingTaskIds.join(', ')}. Call get_task(task_id="${pendingTaskIds[0]}", wait_seconds=30) to retrieve the finished image URL without regenerating.`)
+          }
+          return {
+            isError: incomplete || deliveryErrors.length > 0,
+            content: [{ type: 'text', text: lines.join('\n') }, ...inlineBlocks],
+            structuredContent: {
+              kind: 'image',
+              model: spec.id,
+              status: overallStatus,
+              slots,
+              unsubmitted,
+              deliveryErrors,
+              urls,
+              pendingTaskIds,
+              estimate,
+            },
+          }
         }
 
-        const apiKey = requireKey()
-        const resolvedPaths = (params.source_paths || []).map(resolveUserPath).filter(Boolean)
-        const count = Math.max(1, Math.min(4, Number(params.count || 1)))
-        const allItems = []
-        const pendingTaskIds = []
-
-        for (let i = 0; i < count; i++) {
-          const result = await submitAndPollImage(spec, { ...params, source_paths: resolvedPaths }, {
-            apiKey,
-            baseUrl: resolveBaseUrl(),
-            fetchImpl,
-            allowLocalFiles: isStdio,
-            pollIntervalMs,
-            pollTimeoutMs: isStdio ? 120_000 : 50_000,
-            signal: extra?.signal,
-          })
-          if (result.status === 'failed') {
-            throw new Error(result.error || 'Image generation failed')
-          }
-          if (result.status === 'pending' && result.taskId) {
-            pendingTaskIds.push(result.taskId)
-          } else {
-            allItems.push(...result.items)
-          }
+        const source_paths = (params.source_paths || []).map(resolveUserPath).filter(Boolean)
+        const { slots, items: allItems, unsubmitted } = await imageBatch(spec, { ...params, source_paths }, {
+          apiKey, baseUrl, fetchImpl, allowLocalFiles: isStdio, pollIntervalMs, syncTimeoutMs, signal: reqSignal,
+        })
+        const pendingTaskIds = slots.filter(s => s.status === 'pending').map(s => s.taskId)
+        const failed = slots.find(s => s.error)
+        const receipt = { kind: 'image', model: spec.id, slots, pendingTaskIds, unsubmitted, estimate }
+        const incomplete = !!failed || unsubmitted.length > 0
+        const status = incomplete ? 'partial' : pendingTaskIds.length ? 'pending' : 'completed'
+        if (!allItems.length) {
+          return jobResult({ ...receipt, status: failed?.status || status, error: failed?.error, nextStep: guidance }, incomplete)
         }
 
         if (isStdio && allItems.length > 0) {
-          const saved = await persistImageItems(allItems, {
-            apiKey,
-            baseUrl: resolveBaseUrl(),
-            fetchImpl,
-            signal: extra?.signal,
-          })
+          const saved = []
+          for (const item of allItems) {
+            try {
+              saved.push(...await persistImageItems([item], { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: signalFor(extra) }))
+            } catch (err) {
+              return jobResult({ ...receipt, status: 'delivery_failed', error: sanitizeErrorText(err.message),
+                savedPaths: saved.map(s => s.path), urls: allItems.map(i => i.url).filter(Boolean), nextStep: guidance }, true)
+            }
+          }
           const content = []
           const lines = [
             `Generated ${saved.length} image(s) with **${spec.id}**${estimate?.estimatedUsd ? ` (est. $${estimate.estimatedUsd} / ¥${estimate.estimatedCny})` : ''}.`,
             ...saved.map((s, idx) => `${idx + 1}. Saved: \`${s.path}\` (${(s.size / 1024).toFixed(0)} KB)${s.sourceUrl ? ` · [Open](${buildMediaViewUrl(s.sourceUrl, mediaCatalog.mediaViewBaseUrl) || s.sourceUrl})` : ''}\n${buildLocalImageMarkdown(s.path, `${spec.id} #${idx + 1}`)}`),
           ]
           if (pendingTaskIds.length > 0) lines.push(`Pending task(s): ${pendingTaskIds.join(', ')} (call get_task to collect).`)
+          if (incomplete) lines.push(JSON.stringify({ slots, unsubmitted }), guidance)
           content.push({ type: 'text', text: lines.join('\n') })
           for (const s of saved) {
             if (s.preview) content.push(s.preview)
           }
           return {
+            isError: incomplete,
             content,
             structuredContent: {
               kind: 'image',
               model: spec.id,
-              status: pendingTaskIds.length ? 'partial' : 'completed',
+              status, slots, unsubmitted,
               savedPaths: saved.map((s) => s.path),
               urls: saved.map((s) => s.sourceUrl).filter(Boolean),
               pendingTaskIds,
@@ -592,6 +804,7 @@ export function createBrioiMcpServer(options = {}) {
         // Remote HTTP mode: return clean HTTPS URLs (upload inline bytes via free /v1/media/upload so 2K/4K/8K never drops or bloats chat context!)
         const urls = []
         const inlineBlocks = []
+        const deliveryErrors = []
         for (let idx = 0; idx < allItems.length; idx++) {
           const item = allItems[idx]
           if (item.kind === 'url' && item.url) {
@@ -607,12 +820,13 @@ export function createBrioiMcpServer(options = {}) {
                 apiKey,
                 baseUrl: resolveBaseUrl(),
                 fetchImpl,
-                signal: extra?.signal,
+                signal: signalFor(extra),
               })
               urls.push(hosted.url)
             } catch {
               // Fallback to inline only if upload failed and image is reasonably compact
-              if (item.data.length <= 1_600_000) {
+              if (item.data.length > 1_600_000) deliveryErrors.push(idx + 1)
+              else {
                 inlineBlocks.push({ type: 'image', mimeType: mime, data: item.data })
               }
             }
@@ -626,15 +840,18 @@ export function createBrioiMcpServer(options = {}) {
             return `${i + 1}. Direct URL: ${u}${viewUrl ? ` | Viewer: ${viewUrl}` : ''}`
           }),
         ]
+        if (deliveryErrors.length) lines.push('Delivery failed for output(s): ' + deliveryErrors.join(', ') + '. Do not regenerate automatically.')
+        if (incomplete) lines.push(JSON.stringify({ slots, unsubmitted }), guidance)
         if (pendingTaskIds.length > 0) {
           lines.push(`Still rendering task_id(s): ${pendingTaskIds.join(', ')}. Call get_task to retrieve results.`)
         }
         return {
+          isError: incomplete || !!deliveryErrors.length,
           content: [{ type: 'text', text: lines.join('\n') }, ...inlineBlocks],
           structuredContent: {
             kind: 'image',
             model: spec.id,
-            status: pendingTaskIds.length ? 'pending' : 'completed',
+            status: deliveryErrors.length ? 'delivery_failed' : status, slots, unsubmitted, deliveryErrors,
             urls,
             pendingTaskIds,
             estimate,
@@ -650,18 +867,22 @@ export function createBrioiMcpServer(options = {}) {
     'generate_video',
     {
       title: 'Generate AI video (async)',
-      description: 'Submit an asynchronous video generation task across Seedance 2.6/2.5, Kling 4.5 Preview (supports 480p->1080p finalize_task_id), Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0, and Gemini Omni. Returns task_id immediately (failed tasks are refunded in full). Supports dry_run: true and max_cost_usd guard. CONSUMES CREDITS.',
+      description: 'Submit an asynchronous video generation task across Seedance 2.6/2.5, Kling 4.5 Preview (supports 480p->1080p finalize_task_id), Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0, and Gemini Omni. Returns task_id immediately. Supports dry_run: true and max_cost_usd guard. CONSUMES CREDITS.',
       inputSchema: {
         prompt: z.string().max(4000).optional().describe('Detailed video prompt (required unless finalizing an existing Kling 480p draft)'),
         model: z.string().max(120).optional().describe('Model ID or alias (defaults to seedance-2-5-flash; e.g. doubao-seedance-2-6-261215, kling-4.5-preview, muse-video-2.0, pixverse-v7, happywan)'),
-        duration: z.number().int().min(2).max(60).optional().describe('Clip duration in seconds (default 5s)'),
+        duration: z.number().int().min(1).max(60).optional().describe('Clip duration in seconds (default varies by model)'),
         resolution: z.string().max(16).optional().describe('Resolution, e.g. 480p, 720p, 1080p, 2k, 4k'),
         aspect_ratio: z.string().max(16).optional().describe('Aspect ratio, e.g. 16:9, 9:16, 1:1, 21:9'),
         first_frame: z.string().optional().describe('First-frame image HTTPS URL (or local path in stdio mode)'),
         last_frame: z.string().optional().describe('Last-frame image HTTPS URL (or local path in stdio mode)'),
-        reference_files: z.array(z.string()).max(20).optional().describe('Reference image/video/audio HTTPS URLs (or local paths in stdio mode)'),
+        reference_video_seconds: z.number().positive().max(360).optional(),
+        mute_voice: z.boolean().optional(),
+        camera_motion: z.string().max(100).optional(),
+        style_preset: z.string().max(200).optional(),
+        reference_files: z.array(z.union([z.string(), z.object({ url: z.string().url(), type: z.enum(['image','video','audio']) })])).max(70).optional().describe('Reference image/video/audio HTTPS URLs (or local paths in stdio mode)'),
         generate_audio: z.boolean().optional().describe('Enable/disable native audio where supported'),
-        finalize_task_id: z.string().optional().describe('Existing Kling 4.5 480p draft task_id to upscale to 1080p within 24h'),
+        finalize_task_id: z.string().optional().describe('Kling | Official 480p draft, one separately billed upgrade within 24h. Preview first, then confirm_high_cost.'),
         dry_run: z.boolean().optional().default(false).describe('Validate parameters and return estimated cost without submitting or charging'),
         max_cost_usd: z.number().positive().optional().describe('Abort without charging if estimated USD cost exceeds this cap'),
         confirm_high_cost: z.boolean().optional().default(false).describe('Required for 2K/4K, >10s clips, or estimated cost >= $2.00'),
@@ -671,25 +892,9 @@ export function createBrioiMcpServer(options = {}) {
     async (params, extra) => {
       try {
         if (params.finalize_task_id) {
-          const apiKey = requireKey()
-          const fin = await finalizeVideoTask(params.finalize_task_id, {
-            apiKey,
-            baseUrl: resolveBaseUrl(),
-            fetchImpl,
-            signal: extra?.signal,
+          return await finalizeDraft(params, await loadPricing({ fetchImpl }), {
+            apiKey: requireKey(), baseUrl: resolveBaseUrl(), fetchImpl, signal: signalFor(extra),
           })
-          return {
-            content: [{
-              type: 'text',
-              text: jsonText({
-                status: 'submitted',
-                action: 'finalize_1080p',
-                taskId: fin.taskId,
-                rawStatus: fin.rawStatus,
-                nextStep: `Poll with get_task(task_id="${fin.taskId}", wait_seconds=25) until status="completed".`,
-              }),
-            }],
-          }
         }
 
         if (!params.prompt || !params.prompt.trim()) {
@@ -700,16 +905,17 @@ export function createBrioiMcpServer(options = {}) {
           loadMediaCatalog({ fetchImpl }),
           loadPricing({ fetchImpl }),
         ])
-        const spec = resolveMediaSpec(mediaCatalog, params.model, 'video', pricingData)
+        const { spec, model: pModel } = resolveQuote(pricingData, mediaCatalog, params.model, 'video')
         if (!spec) {
           return { isError: true, content: [{ type: 'text', text: `Unknown video model "${params.model}". Call search_models(category="video") first.` }] }
         }
 
-        const pModel = findPricingModel(pricingData, spec.id)
-        const estimate = pModel ? estimateModelCost(pModel, {
-          duration: params.duration ?? spec.defaultDuration ?? 5,
-          resolution: params.resolution || spec.defaultResolution || '720p',
-        }, pricingData?.usdExchangeRate) : null
+        params = videoParams(spec, params)
+        if (params.reference_video_seconds && !params.has_reference_video) throw new Error('reference_video_seconds requires a video in reference_files')
+        if (!isStdio && [params.first_frame, params.last_frame, ...(params.reference_files || [])].some(ref => ref && !/^https:\/\//i.test(ref.url || ref))) {
+          throw new Error('Remote video references require HTTPS URLs. Use prepare_upload first.')
+        }
+        const estimate = quoteForRequest(pricingData, pModel, spec, params)
 
         if (params.dry_run) {
           return {
@@ -729,24 +935,20 @@ export function createBrioiMcpServer(options = {}) {
           }
         }
 
-        const guard = checkWalletGuardrail({ spec, params, estimate })
-        if (guard.blocked) {
-          return { isError: true, content: [{ type: 'text', text: guard.reason }] }
-        }
-
+        enforceBudget(spec, params, estimate)
         const apiKey = requireKey()
         const normalizedParams = {
           ...params,
           first_frame: params.first_frame ? (isStdio ? resolveUserPath(params.first_frame) : params.first_frame) : undefined,
           last_frame: params.last_frame ? (isStdio ? resolveUserPath(params.last_frame) : params.last_frame) : undefined,
-          reference_files: (params.reference_files || []).map((f) => (isStdio ? resolveUserPath(f) : f)),
+          reference_files: (params.reference_files || []).map((f) => (isStdio && typeof f === 'string' ? resolveUserPath(f) : f)),
         }
         const submitted = await submitVideoTask(spec, normalizedParams, {
           apiKey,
           baseUrl: resolveBaseUrl(),
           fetchImpl,
           allowLocalFiles: isStdio,
-          signal: extra?.signal,
+          signal: signalFor(extra),
         })
 
         return {
@@ -758,7 +960,7 @@ export function createBrioiMcpServer(options = {}) {
               model: submitted.model,
               rawStatus: submitted.rawStatus,
               estimate,
-              nextStep: `Call get_task(task_id="${submitted.taskId}", wait_seconds=25) to wait for completion. Failed tasks are automatically refunded in full.`,
+              nextStep: `Call get_task(task_id="${submitted.taskId}", wait_seconds=25) to wait for completion. Retain the task ID until delivery.`,
             }),
           }],
         }
@@ -774,7 +976,10 @@ export function createBrioiMcpServer(options = {}) {
       title: 'Generate speech, sound effects, or music',
       description: 'Generate speech via Gemini 3.8 Flash TTS (sync, 30 built-in voices, flat per-call rate) or audio/music/SFX/stem separation/dubbing via Seed Audio 1.5 (async). CONSUMES CREDITS.',
       inputSchema: {
-        prompt: z.string().min(1).max(4000).describe('Text to speak (for TTS) or audio/SFX/music script (for Seed Audio 1.5)'),
+        max_cost_usd: z.number().positive().optional().describe('Threshold on estimated cost only, final audio duration may differ'),
+        confirm_high_cost: z.boolean().optional().default(false),
+        dubbing_config: z.object({ target_language: z.string().trim().min(1).max(40) }).passthrough().optional(),
+        prompt: z.string().min(1).max(4000).optional().describe('Text to speak (for TTS) or audio/SFX/music script (for Seed Audio 1.5)'),
         model: z.enum(['seed-audio-1.5', 'gemini-3.8-flash-tts']).optional().default('seed-audio-1.5'),
         voice: z.string().max(40).optional().describe('Voice name for gemini-3.8-flash-tts (e.g. Kore, Puck, Zephyr, Aoede, Charon)'),
         style: z.string().max(200).optional().describe('Speaking tone hint for gemini-3.8-flash-tts'),
@@ -792,23 +997,30 @@ export function createBrioiMcpServer(options = {}) {
     async (params, extra) => {
       try {
         const pricingData = await loadPricing({ fetchImpl })
-        const pModel = findPricingModel(pricingData, params.model)
-        const estimate = pModel ? estimateModelCost(pModel, {
-          duration: params.duration ?? 10,
-          mode: params.mode === 'separate_audio' ? '分轨' : params.video_url ? '视频' : '配音',
-        }, pricingData?.usdExchangeRate) : null
+        if (params.image_url && (params.video_url || params.audio_urls?.length)) throw new Error('Image references cannot accompany audio or video')
+        if (params.model !== 'seed-audio-1.5' && (params.mode || params.video_url || params.image_url || params.audio_urls?.length || params.dubbing_config)) throw new Error('Reference and dubbing modes require Seed Audio')
+        if (params.mode !== 'dubbing_video' && params.dubbing_config) throw new Error('Choose dubbing_video to use dubbing_config')
+        if (params.mode === 'video_reference_to_audio' && !params.video_url) throw new Error('Video reference required')
+        if (params.mode === 'separate_audio' && (params.audio_urls?.length !== 1 || params.video_url)) throw new Error('Separation requires exactly one audio reference')
+        if (params.mode === 'dubbing_video') {
+          if (params.audio_urls?.length || params.prompt?.trim()) throw new Error('Dubbing accepts a video and dubbing_config only')
+          if (!params.dubbing_config || !params.video_url || params.model !== 'seed-audio-1.5') throw new Error('Dubbing requires Seed Audio, video_url and dubbing_config.target_language')
+        } else if (!params.prompt?.trim()) throw new Error('Audio prompt required')
+        const pModel = pricingData?.models?.find(m => m.id === params.model)
+        const estimate = quoteForRequest(pricingData, pModel, null, params)
 
         if (params.dry_run) {
           return { content: [{ type: 'text', text: jsonText({ dryRun: true, model: params.model, estimate, charged: false }) }] }
         }
 
+        enforceBudget({ kind: 'audio' }, params, estimate)
         const apiKey = requireKey()
         const res = await submitAudioGeneration(params, {
           apiKey,
           baseUrl: resolveBaseUrl(),
           fetchImpl,
           allowLocalFiles: isStdio,
-          signal: extra?.signal,
+          signal: signalFor(extra),
         })
 
         if (res.mode === 'async') {
@@ -843,8 +1055,12 @@ export function createBrioiMcpServer(options = {}) {
               mime = 'audio/wav'
             }
             if (isStdio) {
-              const saved = await saveAudioBytes(bytes, { mimeHint: mime })
-              savedPaths.push(saved.path)
+              try {
+                const saved = await saveAudioBytes(bytes, { mimeHint: mime })
+                savedPaths.push(saved.path)
+              } catch (err) {
+                return jobResult({ kind: 'audio', status: 'delivery_failed', urls, savedPaths, error: sanitizeErrorText(err.message) }, true)
+              }
             } else {
               const cleanMime = mime.split(';')[0].trim() || 'audio/wav'
               const ext = cleanMime === 'audio/mpeg' ? 'mp3' : cleanMime === 'audio/ogg' ? 'ogg' : 'wav'
@@ -855,14 +1071,17 @@ export function createBrioiMcpServer(options = {}) {
                   apiKey,
                   baseUrl: resolveBaseUrl(),
                   fetchImpl,
-                  signal: extra?.signal,
+                  signal: signalFor(extra),
                 })
                 urls.push(hosted.url)
               } catch {
-                // Keep graceful note fallback below if upload is rejected
+                // Report delivery_failed with any outputs already delivered below.
               }
             }
           }
+        }
+        if (savedPaths.length + urls.length !== res.items.length) {
+          return jobResult({ kind: 'audio', status: 'delivery_failed', urls, savedPaths, error: 'Audio hosting failed. Do not regenerate automatically.' }, true)
         }
         return {
           content: [{
@@ -872,8 +1091,6 @@ export function createBrioiMcpServer(options = {}) {
               model: res.model,
               urls,
               savedPaths: savedPaths.length ? savedPaths : undefined,
-              inlineAudioBytes: !isStdio && urls.length === 0 && res.items[0]?.data ? Math.round((res.items[0].data.length * 3) / 4) : undefined,
-              note: !isStdio && urls.length === 0 ? 'Gemini TTS returned inline audio bytes that could not be hosted; for direct downloadable HTTPS audio URLs use seed-audio-1.5 or local stdio mode.' : undefined,
               estimate,
             }),
           }],
@@ -906,7 +1123,7 @@ export function createBrioiMcpServer(options = {}) {
           apiKey,
           baseUrl: resolveBaseUrl(),
           fetchImpl,
-          signal: extra?.signal,
+          signal: signalFor(extra),
         })
         return { content: [{ type: 'text', text: jsonText(reply) }] }
       } catch (err) {
@@ -919,10 +1136,10 @@ export function createBrioiMcpServer(options = {}) {
     'get_task',
     {
       title: 'Poll async video/image/audio task status',
-      description: 'Check the status and retrieve output URLs of an async task returned by generate_video, generate_image, or generate_audio. Pass wait_seconds (e.g. 25) to poll automatically before returning.',
+      description: 'Check the status and retrieve output URLs of an async or hosted sync task returned by generate_video, generate_image, or generate_audio (including mcp_sync:... IDs for slow Nano Banana 3 renders). Pass wait_seconds (e.g. 25) to wait automatically before returning.',
       inputSchema: {
-        task_id: z.string().min(1).max(200).describe('Prefixed task_id returned by generate_video / generate_image / generate_audio (e.g. "vid:...", "vid_volc:...", "img_gen:...", "aud:...")'),
-        wait_seconds: z.number().int().min(0).max(180).optional().default(0).describe('Optional seconds to wait/poll before returning (capped at 55s on remote HTTP)'),
+        task_id: z.string().min(1).max(200).describe('Prefixed task_id returned by generate_video / generate_image / generate_audio (e.g. "vid:...", "vid_volc:...", "img_gen:...", "mcp_sync:...", "aud:...")'),
+        wait_seconds: z.number().int().min(0).max(180).optional().default(0).describe('Optional seconds to poll/wait. Returns pending after at most 45s per call.'),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       _meta: { ui: { resourceUri: GALLERY_RESOURCE_URI } },
@@ -930,15 +1147,9 @@ export function createBrioiMcpServer(options = {}) {
     async ({ task_id, wait_seconds }, extra) => {
       try {
         const apiKey = requireKey()
-        const mediaCatalog = await loadMediaCatalog({ fetchImpl }).catch(() => ({ mediaViewBaseUrl: 'https://brioi.com/tools/media-view/' }))
-        const maxWait = isStdio ? Math.min(180, Number(wait_seconds || 0)) : Math.min(maxRemoteWaitSec, Number(wait_seconds || 0))
-        const deadline = Date.now() + maxWait * 1000
-
-        let result = await queryMediaTask(task_id, { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: extra?.signal })
-        while (result.status === 'pending' && Date.now() < deadline && !extra?.signal?.aborted) {
-          await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, Math.max(500, deadline - Date.now()))))
-          result = await queryMediaTask(task_id, { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: extra?.signal })
-        }
+        const result = await waitForTask(task_id, wait_seconds, pollIntervalMs, {
+          apiKey, baseUrl: resolveBaseUrl(), fetchImpl, syncJobs, signal: signalFor(extra),
+        })
 
         if (result.status === 'pending') {
           return {
@@ -956,24 +1167,14 @@ export function createBrioiMcpServer(options = {}) {
           }
         }
 
-        if (result.status === 'failed') {
-          return {
-            isError: true,
-            content: [{
-              type: 'text',
-              text: jsonText({
-                status: 'failed',
-                kind: result.kind,
-                taskId: result.taskId,
-                error: result.error,
-                refundNote: 'Failed async tasks on Brioi are automatically refunded in full.',
-              }),
-            }],
-          }
+        if (result.status !== 'completed') {
+          return jobResult({ ...result, nextStep: 'Check original task and usage logs for settlement. Do not resubmit automatically.' }, true)
         }
 
-        // Completed!
+        const mediaCatalog = await loadMediaCatalog({ fetchImpl })
+        // Preserve job state separately from local file delivery.
         const urls = []
+        const inlineBlocks = []
         const savedPaths = []
         for (let idx = 0; idx < result.items.length; idx++) {
           const item = result.items[idx]
@@ -990,30 +1191,40 @@ export function createBrioiMcpServer(options = {}) {
                 apiKey,
                 baseUrl: resolveBaseUrl(),
                 fetchImpl,
-                signal: extra?.signal,
+                signal: signalFor(extra),
               })
               urls.push(hosted.url)
             } catch {
-              // Ignore failed inline upload fallback
+              if (item.data.length <= 1_600_000) {
+                inlineBlocks.push({ type: 'image', mimeType: mime, data: item.data })
+              } else {
+                return jobResult({ status: 'delivery_failed', taskId: task_id, rawStatus: result.rawStatus, urls,
+                  error: 'Hosting failed. Retry get_task with the same ID.' }, true)
+              }
             }
           }
         }
         const viewerUrls = urls.map((u) => buildMediaViewUrl(u, mediaCatalog.mediaViewBaseUrl)).filter(Boolean)
 
         if (isStdio) {
-          for (const item of result.items) {
-            if (item.kind === 'video_url' && item.url) {
-              const dl = await downloadMediaUrl(item.url, { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: extra?.signal })
-              const saved = await saveVideoBytes(dl.bytes, { mimeHint: dl.contentType })
-              savedPaths.push(saved.path)
-            } else if (item.kind === 'audio_url' && item.url) {
-              const dl = await downloadMediaUrl(item.url, { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: extra?.signal })
-              const saved = await saveAudioBytes(dl.bytes, { mimeHint: dl.contentType })
-              savedPaths.push(saved.path)
-            } else if (item.kind === 'url' || item.kind === 'inline') {
-              const savedImgs = await persistImageItems([item], { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: extra?.signal })
-              savedPaths.push(...savedImgs.map((s) => s.path))
+          try {
+            for (const item of result.items) {
+              if (item.kind === 'video_url' && item.url) {
+                const dl = await downloadMediaUrl(item.url, { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: signalFor(extra) })
+                const saved = await saveVideoBytes(dl.bytes, { mimeHint: dl.contentType })
+                savedPaths.push(saved.path)
+              } else if (item.kind === 'audio_url' && item.url) {
+                const dl = await downloadMediaUrl(item.url, { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: signalFor(extra) })
+                const saved = await saveAudioBytes(dl.bytes, { mimeHint: dl.contentType })
+                savedPaths.push(saved.path)
+              } else if (item.kind === 'url' || item.kind === 'inline') {
+                const savedImgs = await persistImageItems([item], { apiKey, baseUrl: resolveBaseUrl(), fetchImpl, signal: signalFor(extra) })
+                savedPaths.push(...savedImgs.map((s) => s.path))
+              }
             }
+          } catch (err) {
+            return jobResult({ status: 'delivery_failed', taskId: task_id, rawStatus: result.rawStatus,
+              urls, savedPaths, error: sanitizeErrorText(err.message), nextStep: 'Retry get_task, not generation.' }, true)
           }
         }
 
@@ -1030,11 +1241,12 @@ export function createBrioiMcpServer(options = {}) {
               savedPaths: savedPaths.length ? savedPaths : undefined,
               draft: result.draft || undefined,
             }),
-          }],
+          }, ...inlineBlocks],
           structuredContent: {
             kind: result.kind,
             status: 'completed',
             taskId: result.taskId,
+            draft: result.draft || undefined,
             urls,
             viewerUrls,
             savedPaths,
