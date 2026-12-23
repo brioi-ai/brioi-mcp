@@ -445,6 +445,13 @@ export function createBrioiMcpServer(options = {}) {
           fetchImpl,
           exchangeRate: pricingData?.usdExchangeRate || 6.6667,
         })
+        const isZeroAccount = typeof usage.accountBalanceUsd === 'number' && usage.accountBalanceUsd <= 0.001
+        const isZeroToken = !usage.unlimitedQuota && typeof usage.tokenRemainingUsd === 'number' && usage.tokenRemainingUsd <= 0.001
+        if (isZeroAccount || isZeroToken) {
+          usage.zeroBalanceGuidance = isZeroAccount
+            ? 'Your Brioi account balance is $0. Free read-only tools (search_models, get_model, estimate_cost, search_docs, get_doc, get_service_status) work at $0. To run image or video generation, top up at https://vip.brioi.com/wallet or open the bottom-right Support chat on https://vip.brioi.com/wallet to claim the $1 new-user trial credit (Google sign-in eligible — enough for ~60 Nano Banana 3 images or ~20 5s Muse Video clips).'
+            : 'This MCP key has reached its spend cap. Increase the cap or create a new key at https://vip.brioi.com/keys, or top up at https://vip.brioi.com/wallet.'
+        }
         return { content: [{ type: 'text', text: jsonText(usage) }] }
       } catch (err) {
         return errorResult(err)

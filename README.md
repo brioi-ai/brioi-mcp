@@ -1,16 +1,33 @@
 # Brioi MCP
 
-Official Model Context Protocol (MCP) server for **[Brioi](https://brioi.com)** — one unified balance across flagship AI video (**Seedance 2.6 / 2.5**, **Kling 4.5 Preview**, **Muse Video 2.0**, **PixVerse V7**, **HappyWan**, **Wan 3.0**), image (**Nano Banana 3 1K–8K**, **GPT Image 2.6**, **Seedream 5.5**, **Muse Image 2.0**), audio (**Seed Audio 1.5**, **Gemini 3.8 Flash TTS**), and language models (**Claude 5.5**, **GPT-6.3 Astra**, **Gemini 4**, **DeepSeek V4**, **Qwen 4 Max**).
+Official Model Context Protocol (MCP) server for **[Brioi](https://brioi.com)** — plug flagship AI video (**Seedance 2.6 / 2.5**, **Kling 4.5 Preview**, **Muse Video 2.0**, **PixVerse V7**, **HappyWan**, **Wan 3.0**), image (**Nano Banana 3 1K–8K**, **GPT Image 2.6**, **Seedream 5.5**, **Muse Image 2.0**), audio (**Seed Audio 1.5**, **Gemini 3.8 Flash TTS**), and language models (**Claude 5.5**, **GPT-6.3 Astra**, **Gemini 4**, **DeepSeek V4**, **Qwen 4 Max**) directly into **Claude, ChatGPT, Codex, and Cursor** on one shared pay-as-you-go balance.
 
 <p>
   <a href="https://claude.ai/customize/connectors?modal=add-custom-connector&amp;connectorName=Brioi&amp;connectorUrl=https%3A%2F%2Fmcp.brioi.com%2Fmcp"><img src="https://img.shields.io/badge/Add%20to%20Claude-D97757?style=for-the-badge&amp;logo=claude&amp;logoColor=white" alt="Add to Claude" height="28"/></a>
   <a href="https://www.npmjs.com/package/@brioi-ai/mcp"><img src="https://img.shields.io/npm/v/%40brioi-ai%2Fmcp?style=for-the-badge&amp;color=CB3837&amp;logo=npm" alt="npm" height="28"/></a>
   <a href="https://registry.modelcontextprotocol.io/v0/servers?search=com.brioi"><img src="https://img.shields.io/badge/MCP%20Registry-com.brioi%2Fmcp-03A10E?style=for-the-badge" alt="Official MCP Registry" height="28"/></a>
-  <a href="https://brioi.com/mcp/"><img src="https://img.shields.io/badge/Setup%20Guide-111111?style=for-the-badge" alt="Setup Guide" height="28"/></a>
+  <a href="https://brioi.com/en/mcp/"><img src="https://img.shields.io/badge/Setup%20Guide-111111?style=for-the-badge" alt="Setup Guide" height="28"/></a>
   <a href="https://brioi.com/en/pricing/"><img src="https://img.shields.io/badge/Live%20Pricing-E1A34A?style=for-the-badge&amp;logoColor=111111" alt="Live Pricing" height="28"/></a>
 </p>
 
 <!-- mcp-name: com.brioi/mcp -->
+
+## What You Can Generate Inside Claude, ChatGPT & Cursor
+
+Brioi MCP ships with an inline **MCP Apps media preview card** (`ui://brioi/media-card-v1.html`) so generated images, videos, and audio render directly in supported chat clients.
+
+| Seedance 2.6 Video | Muse Video 2.0 (5s clips) | Nano Banana 3 (1K–8K) |
+| :---: | :---: | :---: |
+| <img src="https://brioi.com/_astro/samples/v1/seedance-2-6-runway.webp" alt="Seedance 2.6 sample frame" width="260"/> | <img src="https://brioi.com/_astro/samples/v1/muse-video-2.0-shibuya.webp" alt="Muse Video 2.0 sample frame" width="260"/> | <img src="https://brioi.com/_astro/samples/v1/nano-banana-3-station.webp" alt="Nano Banana 3 sample output" width="260"/> |
+| Cinematic native-audio video<br/>Live rates: `estimate_cost("seedance-2-6")` | Fast B-roll & product motion<br/>Live rates: `estimate_cost("muse-video-2.0")` | Studio product & editorial stills<br/>Live rates: `estimate_cost("nano-banana-3")` |
+
+**Copy-paste starter prompt (after connecting):**
+
+```text
+Using Brioi MCP, first estimate the cost for 2 Nano Banana 3 (1K) studio shots of a matte ceramic pour-over kettle and one 5s Muse Video 2.0 clip animating the best shot. Show me the quote before generating.
+```
+
+> **Zero-risk start:** All 6 pricing, docs & status tools work at `$0` (no sign-in needed on `/public`). To run paid image/video generation on a brand-new account, top up pay-as-you-go at [`vip.brioi.com/wallet`](https://vip.brioi.com/wallet) or open the bottom-right Support chat on `vip.brioi.com` to claim the **$1 new-user trial credit** (Google sign-in eligible — enough for ~60 Nano Banana 3 1K images or ~20 5s Muse Video 2.0 clips).
 
 ## Two Hosted Endpoints (Zero Install)
 

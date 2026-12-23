@@ -188,3 +188,23 @@ test('delivery errors preserve task IDs, invalid media is rejected and upload ex
   assert.equal(res.uploadExpiresInSeconds, 1800)
   assert.equal(res.publicExpiresInSeconds, 72000)
 })
+
+test('zero balance guidance surfaces wallet top-up and $1 trial chat on get_balance and HTTP 403', async t => {
+  const call = await tool(t, (url) => {
+    if (url.includes('/api/usage/token/')) {
+      return Response.json({
+        success: true,
+        data: { name: 'MCP · Claude', unlimited_quota: false, total_available: 5000000, total_used: 0, total_granted: 5000000, user_quota: { total_available: 0, total_used: 0 } },
+      })
+    }
+    return new Response(JSON.stringify({ error: { message: 'Insufficient user quota' } }), { status: 403 })
+  })
+  const bal = JSON.parse((await call('get_balance', {})).content[0].text)
+  assert.equal(bal.accountBalanceUsd, 0)
+  assert.match(bal.zeroBalanceGuidance, /vip\.brioi\.com\/wallet/)
+  assert.match(bal.zeroBalanceGuidance, /\$1 new-user trial credit/)
+  const denied = await call('generate_image', { prompt: 'ceramic kettle', model: banana.id })
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /vip\.brioi\.com\/wallet/)
+  assert.match(denied.content[0].text, /\$1 new-user trial credit/)
+})

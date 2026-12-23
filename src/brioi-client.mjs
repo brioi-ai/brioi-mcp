@@ -177,7 +177,7 @@ async function parseJsonResponse(res, contextLabel) {
       throw err
     }
     if (res.status === 403) {
-      const err = new Error(`Insufficient balance or key group lacks access to this model (HTTP 403): ${sanitizeErrorText(msg)}. Top up at https://vip.brioi.com/wallet or check key group at https://vip.brioi.com/keys`)
+      const err = new Error(`Insufficient balance or key group lacks access to this model (HTTP 403): ${sanitizeErrorText(msg)}. Top up at https://vip.brioi.com/wallet, or open the bottom-right Support chat on https://vip.brioi.com/wallet to claim the $1 new-user trial credit (Google sign-in eligible — enough for ~60 Nano Banana 3 images or ~20 5s Muse Video clips), or check your key group at https://vip.brioi.com/keys`)
       err.status = 403
       throw err
     }
