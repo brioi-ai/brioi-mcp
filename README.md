@@ -110,6 +110,12 @@ Or verify locally with `npx -y @brioi-ai/mcp@latest --self-test` (a standalone z
 
 *(Local stdio mode also includes `open_media` to open saved files in `~/Downloads/BrioiMedia/`.)*
 
+## Midjourney
+
+Call `generate_image` with `{"model":"mj_imagine","prompt":"a ceramic pear --v 9","aspect_ratio":"3:2"}`. One request creates one four-image grid. You can also pass reference images in `source_urls`. Use `mj-v9` for V9 or specify a version in the prompt, such as `--niji 8`.
+
+Pass the returned `mj:...` ID to `get_task` as `task_id`. A pending task can be checked again without submitting another paid job. To extract a single image, call `generate_image` with `{"model":"mj_upscale","parent_task_id":"mj:...","button":"U2"}`. Choose an available button from U1 to U4 in reading order. This costs one additional call and returns a new task ID.
+
 ## Prompt and reference limits
 
 Call `get_model` with the model ID or alias. Its `mediaParameters` includes known limits such as `maxPromptChars`, `maxRefImages`, `maxRefVideos`, `maxRefAudios` and `maxRefFiles`. A missing limit means the API may still apply its own rules. Both `dry_run` and submission check the resolved model before uploading any files.

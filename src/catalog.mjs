@@ -191,7 +191,8 @@ export function searchPricingModels(pricingData, { query = '', category = 'all',
 
   const scored = []
   for (const m of models) {
-    const kind = mediaCatalog?.models?.find(spec => spec.id === m.id)?.kind
+    const spec = mediaCatalog?.models?.find(spec => spec.id === m.id)
+    const kind = spec?.kind
     const mCat = kind || (m.supportedProtocols?.includes('openai-video') ? 'video' : m.category)
     if (cat !== 'all') {
       if (cat === 'audio' || cat === 'tts') {
@@ -209,7 +210,7 @@ export function searchPricingModels(pricingData, { query = '', category = 'all',
     if (terms.length > 0) {
       const idLow = String(m.id || '').toLowerCase()
       const nameLow = String(m.name || '').toLowerCase()
-      const hay = `${idLow} ${nameLow} ${m.vendor || ''} ${m.noteZh || ''} ${m.noteEn || ''} ${(m.supportedProtocols || []).join(' ')}`.toLowerCase()
+      const hay = `${idLow} ${nameLow} ${(spec?.aliases || []).join(' ')} ${m.vendor || ''} ${m.noteZh || ''} ${m.noteEn || ''} ${(m.supportedProtocols || []).join(' ')}`.toLowerCase()
       if (!terms.every((t) => hay.includes(t) || normalizeToken(hay).includes(normalizeToken(t)))) {
         continue
       }
@@ -245,7 +246,8 @@ export function resolveMediaSpec(mediaCatalog, modelInput, kind, pricingData = n
   if (exact) return exact
 
   // 2. Day-0 dynamic synthesis from live pricing/data.json (prevents "Unknown model" when new models launch)
-  if (pricingData && Array.isArray(pricingData.models)) {
+  // Native MJ actions never use the generic OpenAI route, even if a price row suggests it.
+  if (!/^mj[_-]/i.test(raw) && pricingData && Array.isArray(pricingData.models)) {
     const pExact = pricingData.models.find((m) => String(m.id || '').toLowerCase() === raw.toLowerCase())
     if (pExact) {
       const protos = Array.isArray(pExact.supportedProtocols) ? pExact.supportedProtocols : []

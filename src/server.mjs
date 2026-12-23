@@ -2,6 +2,7 @@ import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { validateImageOptions } from './midjourney.mjs'
 import { checkImageCount, checkPrompt } from './media-limits.mjs'
 import {
   assertSafeRemoteUrl,
@@ -45,7 +46,7 @@ import {
 } from './media-store.mjs'
 
 export const SERVER_NAME = 'brioi-mcp'
-export const SERVER_VERSION = '1.0.4'
+export const SERVER_VERSION = '1.0.5'
 
 function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
   const header = Buffer.alloc(44)
@@ -68,7 +69,7 @@ function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample 
 }
 
 const SERVER_INSTRUCTIONS = [
-  'Brioi MCP connects your assistant to Brioi (https://brioi.com) — one unified balance across flagship video (Seedance 2.6/2.5, Kling 4.5, Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0), image (Nano Banana 3 1K-8K, GPT Image 2.6, Seedream 5.5, Muse Image 2.0), audio (Seed Audio 1.5, Gemini TTS), and LLM models (Claude 5.5, GPT-6.3, Gemini 4, DeepSeek V4, Qwen 4 Max).',
+  'Brioi MCP connects your assistant to Brioi (https://brioi.com) — one unified balance across flagship video (Seedance 2.6/2.5, Kling 4.5, Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0), image (Midjourney, Nano Banana 3 1K-8K, GPT Image 2.6, Seedream 5.5, Muse Image 2.0), audio (Seed Audio 1.5, Gemini TTS), and LLM models (Claude 5.5, GPT-6.3, Gemini 4, DeepSeek V4, Qwen 4 Max).',
   'Workflow rules:',
   '1. Always call search_models or get_model to inspect live model IDs, parameters, and current pricing instead of guessing from memory.',
   '2. Before paid video or high-resolution image jobs, call estimate_cost (or pass dry_run: true) and confirm the estimated budget with the user. High-cost requests require confirm_high_cost: true.',
@@ -194,10 +195,10 @@ export function createBrioiMcpServer(options = {}) {
             priceEn: m.displayEn || null,
             priceZh: m.displayZh || null,
             officialReference: m.officialReference?.en || m.officialReference?.zh || null,
-            protocols: m.supportedProtocols || [],
+            protocols: media?.protocol === 'midjourney' ? ['midjourney'] : m.supportedProtocols || [],
             enabledForKey: enabledIds ? enabledIds.has(m.id) : undefined,
             mediaSpecSummary: media ? {
-              kind: media.kind, defaultSize: media.defaultSize, defaultResolution: media.defaultResolution,
+              kind: media.kind, protocol: media.protocol, summary: media.summary, defaultSize: media.defaultSize, defaultResolution: media.defaultResolution,
               defaultDuration: media.defaultDuration,
               minPromptChars: media.minPromptChars, maxPromptChars: media.maxPromptChars, maxRefImages: media.maxRefImages,
               maxRefVideos: media.maxRefVideos, maxRefAudios: media.maxRefAudios, maxRefFiles: media.maxRefFiles,
@@ -254,7 +255,7 @@ export function createBrioiMcpServer(options = {}) {
             text: jsonText({
               id: pModel?.id || mSpec?.id,
               asOfDate: pricingData?.asOfDate || null,
-              pricing: pModel || null,
+              pricing: pModel && mSpec?.protocol === 'midjourney' ? { ...pModel, supportedProtocols: ['midjourney'] } : pModel || null,
               pricingStale: !!pricingData?.stale,
               mediaParameters: mSpec || null,
               portraitNote: /seedance/i.test(pModel?.id || mSpec?.id || '')
@@ -508,9 +509,11 @@ export function createBrioiMcpServer(options = {}) {
     'generate_image',
     {
       title: 'Generate or edit AI images',
-      description: 'Generate or edit 1-4 images across Nano Banana 3 (1K-8K), GPT Image 2/2.5/2.6 (incl. GIF), Seedream 5.5, and Muse Image 2.0. Supports dry_run: true for zero-cost price preview, max_cost_usd budget guard, and confirm_high_cost for 8K. CONSUMES CREDITS.',
+      description: 'Generate or edit 1-4 images across Midjourney (mj_imagine produces one grid per call, mj_upscale selects U1–U4 for a separate charge), Nano Banana 3 (1K-8K), GPT Image 2/2.5/2.6 (incl. GIF), Seedream 5.5, and Muse Image 2.0. Supports dry_run: true for zero-cost price preview, max_cost_usd budget guard, and confirm_high_cost for 8K. CONSUMES CREDITS.',
       inputSchema: {
-        prompt: z.string().min(1).describe('Visual prompt or edit instruction. Check get_model for model-specific character limits.'),
+        prompt: z.string().min(1).optional().describe('Required except for mj_upscale. Put Midjourney options such as --v 9 or --niji 8 at the end.'),
+        parent_task_id: z.string().trim().min(1).max(200).optional().describe('mj_upscale only. Completed Midjourney grid ID (mj:...) from get_task.'),
+        button: z.enum(['U1', 'U2', 'U3', 'U4']).optional().describe('mj_upscale only. Select one grid cell in reading order.'),
         model: z.string().max(120).optional().describe('Model ID or alias (defaults to nano-banana-3). Call search_models(category="image") to browse.'),
         size: z.string().max(32).optional().describe('Resolution tier (1K/2K/4K/8K for Nano Banana 3, or auto/1024x1024/1536x1024 for GPT Image)'),
         aspect_ratio: z.string().max(16).optional().describe('Aspect ratio, e.g. 1:1, 16:9, 9:16, 3:2, 2:3, 4:5, 21:9'),
@@ -541,7 +544,8 @@ export function createBrioiMcpServer(options = {}) {
           return { isError: true, content: [{ type: 'text', text: `Unknown image model "${params.model}". Call search_models(category="image") first.` }] }
         }
         const refs = (params.source_paths?.length || 0) + (params.source_urls?.length || 0)
-        checkPrompt(spec, params.prompt)
+        validateImageOptions(spec, params)
+        if (spec.id !== 'mj_upscale') checkPrompt(spec, params.prompt)
         checkImageCount(spec, refs)
         if (spec.protocol === 'gemini_sync' && !spec.requiresInlineRefForSizes?.includes((params.size || spec.defaultSize).toUpperCase())) {
           for (const ref of params.source_urls || []) {
@@ -1149,7 +1153,7 @@ export function createBrioiMcpServer(options = {}) {
       title: 'Poll async video/image/audio task status',
       description: 'Check the status and retrieve output URLs of an async or hosted sync task returned by generate_video, generate_image, or generate_audio (including mcp_sync:... IDs for slow Nano Banana 3 renders). Pass wait_seconds (e.g. 25) to wait automatically before returning.',
       inputSchema: {
-        task_id: z.string().min(1).max(200).describe('Prefixed task_id returned by generate_video / generate_image / generate_audio (e.g. "vid:...", "vid_volc:...", "img_gen:...", "mcp_sync:...", "aud:...")'),
+        task_id: z.string().min(1).max(200).describe('Prefixed task_id returned by generate_video / generate_image / generate_audio (e.g. "vid:...", "vid_volc:...", "img_gen:...", "mj:...", "mcp_sync:...", "aud:...")'),
         wait_seconds: z.number().int().min(0).max(180).optional().default(0).describe('Optional seconds to poll/wait. Returns pending after at most 45s per call.'),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -1216,6 +1220,8 @@ export function createBrioiMcpServer(options = {}) {
           }
         }
         const viewerUrls = urls.map((u) => buildMediaViewUrl(u, mediaCatalog.mediaViewBaseUrl)).filter(Boolean)
+        const buttons = Object.keys(result.upscaleButtons || {})
+        const upscale = buttons.length ? { model: 'mj_upscale', parent_task_id: result.taskId, buttons, separatelyBilled: true } : undefined
 
         if (isStdio) {
           try {
@@ -1251,6 +1257,7 @@ export function createBrioiMcpServer(options = {}) {
               viewerUrls: viewerUrls.length ? viewerUrls : undefined,
               savedPaths: savedPaths.length ? savedPaths : undefined,
               draft: result.draft || undefined,
+              upscale,
             }),
           }, ...inlineBlocks],
           structuredContent: {
@@ -1258,6 +1265,7 @@ export function createBrioiMcpServer(options = {}) {
             status: 'completed',
             taskId: result.taskId,
             draft: result.draft || undefined,
+            upscale,
             urls,
             viewerUrls,
             savedPaths,

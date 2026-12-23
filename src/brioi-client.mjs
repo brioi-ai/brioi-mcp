@@ -1,3 +1,4 @@
+import { buildImagine, buildUpscale, mjId, mjResult, mjSubmission, validateImageOptions } from './midjourney.mjs'
 import { checkVideoReferences } from './media-limits.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { lookup } from 'node:dns/promises'
@@ -128,19 +129,20 @@ export function loadLocalApiKey() {
 export function encodeTaskId(prefix, rawId) {
   const id = String(rawId || '').trim()
   if (!id) throw new Error('Gateway did not return a valid task_id')
-  if (/^(img_gen|img_edit|vid|vid_volc|aud|mcp_sync):/.test(id)) return id
+  if (/^(mj|img_gen|img_edit|vid|vid_volc|aud|mcp_sync):/.test(id)) return id
   return `${prefix}:${id}`
 }
 
 export function parseTaskId(input, fallbackKind = '') {
   const raw = String(input || '').trim()
   if (!raw) throw new Error('task_id cannot be empty')
-  const match = /^(img_gen|img_edit|vid|vid_volc|aud|mcp_sync):(.+)$/.exec(raw)
+  const match = /^(mj|img_gen|img_edit|vid|vid_volc|aud|mcp_sync):(.+)$/.exec(raw)
   if (match) {
     return { prefix: match[1], rawId: match[2].trim() }
   }
   if (fallbackKind === 'audio') return { prefix: 'aud', rawId: raw }
   if (fallbackKind === 'video_volcengine') return { prefix: 'vid_volc', rawId: raw }
+  if (fallbackKind === 'midjourney') return { prefix: 'mj', rawId: raw }
   if (fallbackKind === 'video') return { prefix: 'vid', rawId: raw }
   if (fallbackKind === 'image_edit') return { prefix: 'img_edit', rawId: raw }
   return { prefix: 'img_gen', rawId: raw }
@@ -171,7 +173,7 @@ async function parseJsonResponse(res, contextLabel) {
     throw new Error(`${contextLabel} returned non-JSON response (HTTP ${res.status})`)
   }
   if (!res.ok) {
-    const msg = parsed?.error?.message || parsed?.message || parsed?.fail_reason || text
+    const msg = parsed?.error?.message || parsed?.message || parsed?.fail_reason || parsed?.description || text
     if (res.status === 401) {
       const err = new Error(`Brioi API key invalid, expired, or revoked (HTTP 401): ${sanitizeErrorText(msg)}. Reconnect via OAuth or manage keys at https://vip.brioi.com/keys`)
       err.status = 401
@@ -500,8 +502,11 @@ export function extractGeminiImages(responseJson) {
 }
 
 export function buildImageSubmission(spec, params, { refUrls = [], inlineRefs = [], baseUrl = getBaseUrl() } = {}) {
+  validateImageOptions(spec, params)
+  if (spec.id === 'mj_upscale') throw new Error('Resolve the parent task before submitting mj_upscale.')
   const prompt = String(params.prompt || '').trim()
   if (!prompt) throw new Error('prompt cannot be empty')
+  if (spec.protocol === 'midjourney') return buildImagine(params, refUrls, baseUrl)
   const hasRefs = refUrls.length > 0 || inlineRefs.length > 0
 
   if (spec.protocol === 'gemini_sync') {
@@ -753,6 +758,7 @@ export async function submitAndPollImage(spec, params, {
   syncTimeoutMs = getSyncImageTimeoutMs(),
   signal,
 }) {
+  if (spec.id === 'mj_upscale') validateImageOptions(spec, params)
   const sourcePaths = Array.isArray(params.source_paths) ? params.source_paths : []
   const sourceUrls = Array.isArray(params.source_urls) ? params.source_urls : []
   if (sourcePaths.length > 0 && !allowLocalFiles) {
@@ -806,7 +812,11 @@ export async function submitAndPollImage(spec, params, {
     }
   }
 
-  const sub = buildImageSubmission(spec, params, { refUrls, inlineRefs, baseUrl })
+  const sub = spec.id === 'mj_upscale'
+    ? buildUpscale(await queryMediaTask(params.parent_task_id, {
+        apiKey, baseUrl, fetchImpl, signal, fallbackKind: 'midjourney',
+      }), params.button, baseUrl)
+    : buildImageSubmission(spec, params, { refUrls, inlineRefs, baseUrl })
   signal?.throwIfAborted()
   const reqHeaders = getGatewayHeaders(apiKey, {
     'Content-Type': 'application/json',
@@ -821,6 +831,8 @@ export async function submitAndPollImage(spec, params, {
   })
   const json = await parseJsonResponse(res, `Submit image generation (${spec.id})`)
 
+  // Return the receipt immediately. Poll via get_task even for a single grid.
+  if (sub.taskPrefix === 'mj') return mjSubmission(json, sanitizeErrorText)
   if (sub.mode === 'gemini_sync') {
     const items = extractGeminiImages(json)
     if (items.length === 0) {
@@ -1065,6 +1077,13 @@ export async function queryMediaTask(taskIdInput, {
 }) {
   const { prefix, rawId } = parseTaskId(taskIdInput, fallbackKind)
   const fullTaskId = `${prefix}:${rawId}`
+
+  if (prefix === 'mj') {
+    const res = await fetchImpl(baseUrl + '/mj/task/' + mjId(rawId) + '/fetch', {
+      method: 'GET', headers: getGatewayHeaders(apiKey), signal: requestSignal(signal, 30_000),
+    })
+    return mjResult(rawId, await parseJsonResponse(res, 'Query Midjourney task'), sanitizeErrorText)
+  }
 
   if (prefix === 'aud') {
     const res = await fetchImpl(`${baseUrl}/v1/audios/generations/${encodeURIComponent(rawId)}`, {

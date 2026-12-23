@@ -123,6 +123,7 @@ export async function waitForTask(taskId, waitSec, interval, opts) {
     }
     return opts.syncJobs.waitForJob(taskId, opts.apiKey, waitSec, opts.signal)
   }
+  if (prefix === 'mj') interval = Math.max(interval, 5000)
   const deadline = Date.now() + Math.min(45, waitSec) * 1000
   let current = await queryMediaTask(taskId, opts)
   while (current.status === 'pending' && Date.now() < deadline) {

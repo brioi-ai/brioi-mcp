@@ -441,6 +441,35 @@
       "defaultAspectRatio": "1:1"
     },
     {
+      "id": "mj_imagine",
+      "kind": "image",
+      "protocol": "midjourney",
+      "title": "Midjourney Imagine",
+      "summary": "文生图四宫格，支持参考图与 --ar、--v 9、--niji 8，按任务计费。",
+      "aliases": [
+        "midjourney",
+        "mj",
+        "mj-imagine",
+        "mj-v9",
+        "mjv9",
+        "midjourney-v9",
+        "midjourneyv9"
+      ],
+      "supportsEdit": false
+    },
+    {
+      "id": "mj_upscale",
+      "kind": "image",
+      "protocol": "midjourney",
+      "title": "Midjourney Upscale",
+      "summary": "从成功的四宫格中提取单图，传 parent_task_id 和 button（U1–U4），单独计费。",
+      "aliases": [
+        "mj-upscale"
+      ],
+      "maxRefImages": 0,
+      "supportsEdit": false
+    },
+    {
       "id": "doubao-seedance-2-6-flash-261215",
       "kind": "video",
       "protocol": "video_volcengine",
@@ -1455,5 +1484,5 @@
       "maxRefFiles": 15
     }
   ],
-  "revision": 4
+  "revision": 5
 }
