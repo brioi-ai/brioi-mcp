@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-21",
+  "updatedAt": "2026-12-23",
   "defaultImageModel": "nano-banana-3",
   "defaultVideoModel": "seedance-2-5-flash",
   "mediaViewBaseUrl": "https://brioi.com/tools/media-view/",
@@ -65,7 +65,7 @@
         "openai画图"
       ],
       "supportsEdit": true,
-      "maxRefImages": 10,
+      "maxRefImages": 16,
       "sizes": [
         "auto",
         "1024x1024",
@@ -101,7 +101,7 @@
       ],
       "supportsEdit": true,
       "supportsGif": true,
-      "maxRefImages": 10,
+      "maxRefImages": 16,
       "sizes": [
         "auto",
         "1024x1024",
@@ -128,7 +128,7 @@
       ],
       "supportsEdit": true,
       "supportsGif": true,
-      "maxRefImages": 10,
+      "maxRefImages": 16,
       "sizes": [
         "auto",
         "1024x1024",
@@ -154,7 +154,7 @@
         "gpt-image-2.5"
       ],
       "supportsEdit": true,
-      "maxRefImages": 10,
+      "maxRefImages": 16,
       "sizes": [
         "auto",
         "1024x1024",
@@ -179,7 +179,7 @@
         "sunburst-2.5"
       ],
       "supportsEdit": true,
-      "maxRefImages": 10,
+      "maxRefImages": 16,
       "sizes": [
         "auto",
         "1024x1024",
@@ -248,7 +248,9 @@
         "21:9"
       ],
       "defaultAspectRatio": "1:1",
-      "defaultSize": "2K"
+      "defaultSize": "2K",
+      "maxPromptChars": 2000,
+      "minPromptChars": 3
     },
     {
       "id": "muse-image-2.0",
@@ -326,7 +328,7 @@
         "香蕉2"
       ],
       "supportsEdit": true,
-      "maxRefImages": 10,
+      "maxRefImages": 5,
       "sizes": [
         "1K",
         "2K",
@@ -355,7 +357,7 @@
         "香蕉pro"
       ],
       "supportsEdit": true,
-      "maxRefImages": 10,
+      "maxRefImages": 14,
       "sizes": [
         "1K",
         "2K",
@@ -388,7 +390,7 @@
         "gemini-flash-image"
       ],
       "supportsEdit": true,
-      "maxRefImages": 10,
+      "maxRefImages": 5,
       "sizes": [
         "1K",
         "2K",
@@ -416,7 +418,7 @@
         "gemini-pro-image"
       ],
       "supportsEdit": true,
-      "maxRefImages": 10,
+      "maxRefImages": 14,
       "sizes": [
         "1K",
         "2K",
@@ -468,7 +470,12 @@
       "defaultAspectRatio": "16:9",
       "supportsFirstLastFrame": false,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxPromptChars": 15000,
+      "maxRefImages": 10,
+      "maxRefVideos": 5,
+      "maxRefAudios": 5,
+      "maxRefFiles": 20
     },
     {
       "id": "doubao-seedance-2-6-261215",
@@ -504,7 +511,12 @@
       "defaultAspectRatio": "16:9",
       "supportsFirstLastFrame": false,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxPromptChars": 15000,
+      "maxRefImages": 30,
+      "maxRefVideos": 10,
+      "maxRefAudios": 10,
+      "maxRefFiles": 50
     },
     {
       "id": "seedance-2-5-flash",
@@ -538,7 +550,11 @@
       "defaultAspectRatio": "9:16",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxRefImages": 10,
+      "maxRefVideos": 5,
+      "maxRefAudios": 5,
+      "maxRefFiles": 20
     },
     {
       "id": "seedance-2-5",
@@ -576,7 +592,11 @@
       "defaultAspectRatio": "9:16",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxRefImages": 30,
+      "maxRefVideos": 10,
+      "maxRefAudios": 10,
+      "maxRefFiles": 50
     },
     {
       "id": "kling-4.5-preview",
@@ -611,7 +631,43 @@
       "supportsFirstLastFrame": true,
       "supportsRefVideo": false,
       "supportsRefAudio": false,
-      "supportsFinalize": true
+      "supportsFinalize": true,
+      "maxPromptChars": 22000,
+      "maxRefImages": 2,
+      "maxRefVideos": 0,
+      "maxRefAudios": 0,
+      "maxRefFiles": 2,
+      "exclusiveFrames": true
+    },
+    {
+      "id": "kling-4.5-multi",
+      "kind": "video",
+      "protocol": "video_v1_ref",
+      "title": "Kling 4.5 Multi",
+      "summary": "可灵 4.5 多图融合，支持纯文生视频或 2–10 张参考图",
+      "aliases": [
+        "可灵4.5多图"
+      ],
+      "resolutions": [
+        "480p",
+        "1080p"
+      ],
+      "defaultResolution": "480p",
+      "minDuration": 3,
+      "maxDuration": 45,
+      "defaultDuration": 4,
+      "aspectRatios": [
+        "16:9"
+      ],
+      "defaultAspectRatio": "16:9",
+      "supportsFirstLastFrame": false,
+      "supportsRefVideo": false,
+      "supportsRefAudio": false,
+      "minRefImagesIfPresent": 2,
+      "maxRefImages": 10,
+      "maxRefVideos": 0,
+      "maxRefAudios": 0,
+      "maxRefFiles": 10
     },
     {
       "id": "muse-video-2.0",
@@ -643,7 +699,11 @@
       "defaultAspectRatio": "16:9",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxRefImages": 20,
+      "maxRefVideos": 5,
+      "maxRefAudios": 5,
+      "maxRefFiles": 30
     },
     {
       "id": "pixverse-v7",
@@ -684,7 +744,13 @@
       "supportsFirstLastFrame": false,
       "supportsFirstFrameOnly": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxPromptChars": 10000,
+      "maxRefImages": 30,
+      "maxRefVideos": 5,
+      "maxRefAudios": 5,
+      "maxRefFiles": 40,
+      "exclusiveFrames": true
     },
     {
       "id": "kling-4.0",
@@ -717,7 +783,13 @@
       "defaultAspectRatio": "16:9",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": false
+      "supportsRefAudio": false,
+      "maxPromptChars": 11000,
+      "maxRefImages": 10,
+      "maxRefVideos": 5,
+      "maxRefAudios": 0,
+      "maxRefFiles": 15,
+      "exclusiveFrames": true
     },
     {
       "id": "kling-4.0-flash",
@@ -743,9 +815,14 @@
         "21:9"
       ],
       "defaultAspectRatio": "16:9",
-      "supportsFirstLastFrame": true,
-      "supportsRefVideo": true,
-      "supportsRefAudio": false
+      "supportsFirstLastFrame": false,
+      "supportsRefVideo": false,
+      "supportsRefAudio": false,
+      "maxPromptChars": 11000,
+      "maxRefImages": 10,
+      "maxRefVideos": 0,
+      "maxRefAudios": 0,
+      "maxRefFiles": 10
     },
     {
       "id": "grok-imagine-video-1.5",
@@ -779,7 +856,11 @@
       "supportsFirstLastFrame": false,
       "supportsRefRoles": false,
       "supportsRefVideo": false,
-      "supportsRefAudio": false
+      "supportsRefAudio": false,
+      "maxRefImages": 7,
+      "maxRefVideos": 0,
+      "maxRefAudios": 0,
+      "maxRefFiles": 7
     },
     {
       "id": "happywan",
@@ -814,7 +895,13 @@
       "defaultAspectRatio": "16:9",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxPromptChars": 20000,
+      "maxRefImages": 50,
+      "maxRefVideos": 10,
+      "maxRefAudios": 10,
+      "maxRefFiles": 70,
+      "exclusiveFrames": true
     },
     {
       "id": "happywan-prime",
@@ -847,7 +934,13 @@
       "defaultAspectRatio": "16:9",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": true
+      "supportsRefAudio": true,
+      "maxPromptChars": 20000,
+      "maxRefImages": 50,
+      "maxRefVideos": 10,
+      "maxRefAudios": 10,
+      "maxRefFiles": 70,
+      "exclusiveFrames": true
     },
     {
       "id": "gemini-omni-1.2-flash",
@@ -882,7 +975,12 @@
       "defaultAspectRatio": "9:16",
       "supportsFirstLastFrame": true,
       "supportsRefVideo": true,
-      "supportsRefAudio": false
+      "supportsRefAudio": false,
+      "maxRefImages": 6,
+      "maxRefVideos": 3,
+      "maxRefAudios": 0,
+      "maxRefFiles": 9,
+      "exclusiveFrames": true
     },
     {
       "id": "omni-fast",
@@ -909,7 +1007,12 @@
       "defaultAspectRatio": "16:9",
       "supportsFirstLastFrame": false,
       "supportsRefVideo": true,
-      "supportsRefAudio": false
+      "supportsRefAudio": false,
+      "maxRefImages": 5,
+      "maxRefVideos": 1,
+      "maxRefAudios": 0,
+      "maxRefFiles": 6,
+      "maxRefImagesWithVideo": 3
     },
     {
       "id": "seedance-2-6",
@@ -944,7 +1047,12 @@
         "4k",
         "2k"
       ],
-      "supportsFirstLastFrame": true
+      "supportsFirstLastFrame": true,
+      "maxPromptChars": 15000,
+      "maxRefImages": 30,
+      "maxRefVideos": 10,
+      "maxRefAudios": 10,
+      "maxRefFiles": 50
     },
     {
       "id": "seedance-2-6-flash",
@@ -978,7 +1086,12 @@
         "4k",
         "2k"
       ],
-      "supportsFirstLastFrame": true
+      "supportsFirstLastFrame": true,
+      "maxPromptChars": 15000,
+      "maxRefImages": 10,
+      "maxRefVideos": 5,
+      "maxRefAudios": 5,
+      "maxRefFiles": 20
     },
     {
       "id": "minimax-h3-max-turbo",
@@ -1008,7 +1121,11 @@
       "defaultAspectRatio": "16:9",
       "minDuration": 5,
       "maxDuration": 15,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxRefImages": 9,
+      "maxRefVideos": 3,
+      "maxRefAudios": 3,
+      "maxRefFiles": 12
     },
     {
       "id": "minimax-h3",
@@ -1037,7 +1154,12 @@
       "defaultAspectRatio": "16:9",
       "minDuration": 1,
       "maxDuration": 15,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxPromptChars": 7000,
+      "maxRefImages": 9,
+      "maxRefVideos": 3,
+      "maxRefAudios": 3,
+      "maxRefFiles": 12
     },
     {
       "id": "minimax-h3-max",
@@ -1068,7 +1190,11 @@
       "minDuration": 5,
       "maxDuration": 15,
       "defaultDuration": 5,
-      "supportsFirstLastFrame": false
+      "supportsFirstLastFrame": false,
+      "maxRefImages": 5,
+      "maxRefVideos": 1,
+      "maxRefAudios": 1,
+      "maxRefFiles": 7
     },
     {
       "id": "wan3.0-video",
@@ -1098,7 +1224,13 @@
       "defaultAspectRatio": "9:16",
       "minDuration": 4,
       "maxDuration": 30,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxRefImages": 10,
+      "maxRefVideos": 5,
+      "maxRefAudios": 5,
+      "maxRefFiles": 20,
+      "exclusiveFrames": true,
+      "promptOptionalWithMedia": true
     },
     {
       "id": "wan3.0-video-prime",
@@ -1126,7 +1258,13 @@
       "defaultAspectRatio": "9:16",
       "minDuration": 4,
       "maxDuration": 30,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxRefImages": 10,
+      "maxRefVideos": 5,
+      "maxRefAudios": 5,
+      "maxRefFiles": 20,
+      "exclusiveFrames": true,
+      "promptOptionalWithMedia": true
     },
     {
       "id": "magi-2",
@@ -1153,7 +1291,13 @@
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
       "maxDuration": 30,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxPromptChars": 15000,
+      "maxRefImages": 10,
+      "maxRefVideos": 3,
+      "maxRefAudios": 5,
+      "maxRefFiles": 18,
+      "supportsFirstLastFrame": false
     },
     {
       "id": "sora",
@@ -1210,7 +1354,11 @@
       "maxDuration": 40,
       "defaultDuration": 5,
       "supportsRefAudio": false,
-      "supportsRefVideo": true
+      "supportsRefVideo": true,
+      "maxRefImages": 9,
+      "maxRefVideos": 1,
+      "maxRefAudios": 0,
+      "maxRefFiles": 10
     },
     {
       "id": "seedance-2-0",
@@ -1240,7 +1388,11 @@
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
       "maxDuration": 15,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxRefImages": 9,
+      "maxRefVideos": 3,
+      "maxRefAudios": 3,
+      "maxRefFiles": 15
     },
     {
       "id": "seedance-2-0-fast",
@@ -1266,7 +1418,11 @@
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
       "maxDuration": 15,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxRefImages": 9,
+      "maxRefVideos": 3,
+      "maxRefAudios": 3,
+      "maxRefFiles": 15
     },
     {
       "id": "seedance-2-0-mini",
@@ -1292,8 +1448,12 @@
       "defaultAspectRatio": "16:9",
       "minDuration": 4,
       "maxDuration": 15,
-      "defaultDuration": 5
+      "defaultDuration": 5,
+      "maxRefImages": 9,
+      "maxRefVideos": 3,
+      "maxRefAudios": 3,
+      "maxRefFiles": 15
     }
   ],
-  "revision": 3
+  "revision": 4
 }

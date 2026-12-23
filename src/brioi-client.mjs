@@ -1,3 +1,4 @@
+import { checkVideoReferences } from './media-limits.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { lookup } from 'node:dns/promises'
 import { existsSync, readFileSync } from 'node:fs'
@@ -638,17 +639,13 @@ export function videoParams(spec, params) {
   if (spec.aspectRatios && !spec.aspectRatios.includes(aspect_ratio)) throw new Error('Supported ratios: ' + spec.aspectRatios.join(', '))
   if (spec.id === 'minimax-h3' && resolution === '2k' && (duration < 4 || aspect_ratio === 'adaptive')) throw new Error('MiniMax H3 2K requires >=4s and a fixed ratio')
   if (aspect_ratio === 'adaptive' && !frames && !types.some(t => t !== 'audio')) throw new Error('Adaptive ratio requires a visual reference')
-  if (frames && spec.supportsFirstLastFrame === false && !spec.supportsFirstFrameOnly) throw new Error('This model has no strict frames. Use reference_files.')
-  if (params.last_frame && spec.supportsFirstFrameOnly) throw new Error('Only first_frame is supported')
-  if (types.includes('video') && spec.supportsRefVideo === false) throw new Error('Video references are not supported')
-  if (types.includes('audio') && spec.supportsRefAudio === false) throw new Error('Audio references are not supported')
-  if (spec.id.startsWith('wan3.0-') && ((frames && refs.length) || (params.last_frame && !params.first_frame))) throw new Error('Wan requires first_frame before last_frame. Do not mix frames with references.')
+  checkVideoReferences(spec, params, types)
   return { ...params, duration, resolution, aspect_ratio, has_reference_video: types.includes('video') }
 }
 
 export function buildVideoSubmission(spec, params, { uploadedRefs = [], baseUrl = getBaseUrl() } = {}) {
   const prompt = String(params.prompt || '').trim()
-  if (!prompt) throw new Error('prompt cannot be empty')
+  if (!prompt && !(spec.promptOptionalWithMedia && uploadedRefs.length)) throw new Error('prompt cannot be empty')
 
   if (spec.protocol === 'video_volcengine') {
     const duration = Number(params.duration ?? spec.defaultDuration ?? 5)
@@ -701,7 +698,7 @@ export function buildVideoSubmission(spec, params, { uploadedRefs = [], baseUrl 
 
   const body = {
     model: spec.id,
-    prompt,
+    ...(prompt ? { prompt } : {}),
     duration,
     aspect_ratio: String(params.aspect_ratio || spec.defaultAspectRatio || '16:9'),
   }

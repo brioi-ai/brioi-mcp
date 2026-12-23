@@ -2,6 +2,7 @@ import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { checkImageCount, checkPrompt } from './media-limits.mjs'
 import {
   assertSafeRemoteUrl,
   buildMediaViewUrl,
@@ -44,7 +45,7 @@ import {
 } from './media-store.mjs'
 
 export const SERVER_NAME = 'brioi-mcp'
-export const SERVER_VERSION = '1.0.3'
+export const SERVER_VERSION = '1.0.4'
 
 function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
   const header = Buffer.alloc(44)
@@ -195,7 +196,12 @@ export function createBrioiMcpServer(options = {}) {
             officialReference: m.officialReference?.en || m.officialReference?.zh || null,
             protocols: m.supportedProtocols || [],
             enabledForKey: enabledIds ? enabledIds.has(m.id) : undefined,
-            mediaSpecSummary: media ? { kind: media.kind, defaultSize: media.defaultSize, defaultResolution: media.defaultResolution, defaultDuration: media.defaultDuration } : undefined,
+            mediaSpecSummary: media ? {
+              kind: media.kind, defaultSize: media.defaultSize, defaultResolution: media.defaultResolution,
+              defaultDuration: media.defaultDuration,
+              minPromptChars: media.minPromptChars, maxPromptChars: media.maxPromptChars, maxRefImages: media.maxRefImages,
+              maxRefVideos: media.maxRefVideos, maxRefAudios: media.maxRefAudios, maxRefFiles: media.maxRefFiles,
+            } : undefined,
             pageUrl: m.modelPageEn || m.modelPageZh || null,
           }
         })
@@ -276,7 +282,7 @@ export function createBrioiMcpServer(options = {}) {
         size: z.string().max(32).optional().describe('Image size tier (e.g. 1K, 2K, 4K, 8K)'),
         count: z.number().int().min(1).max(100).optional().default(1).describe('Number of images or calls'),
         mode: z.enum(['text_to_audio', 'reference_to_audio', 'video_reference_to_audio', 'separate_audio', 'dubbing_video']).optional(),
-        reference_count: z.number().int().min(0).max(10).optional().describe('Number of input images per call'),
+        reference_count: z.number().int().min(0).optional().describe('Input image count. See get_model for the selected model’s limit.'),
         reference_video_seconds: z.number().positive().max(360).optional().describe('Total reference video seconds per output'),
         input_tokens: z.number().int().min(0).optional().describe('LLM total input tokens'),
         cached_input_tokens: z.number().int().min(0).optional().describe('LLM prompt-cache-read input tokens'),
@@ -294,6 +300,7 @@ export function createBrioiMcpServer(options = {}) {
             content: [{ type: 'text', text: `Model "${params.model}" not found in live pricing catalog. Call search_models first.` }],
           }
         }
+        if (spec && params.reference_count != null) checkImageCount(spec, params.reference_count)
         const effective = spec?.kind === 'video' ? videoParams(spec, params) : params
         const estimate = quoteForRequest(pricingData, pModel, spec, effective)
         if (!(estimate?.estimatedUsd >= 0) || estimate?.estimatedUsd == null) throw new Error(estimate?.note || 'Current price unavailable.')
@@ -503,7 +510,7 @@ export function createBrioiMcpServer(options = {}) {
       title: 'Generate or edit AI images',
       description: 'Generate or edit 1-4 images across Nano Banana 3 (1K-8K), GPT Image 2/2.5/2.6 (incl. GIF), Seedream 5.5, and Muse Image 2.0. Supports dry_run: true for zero-cost price preview, max_cost_usd budget guard, and confirm_high_cost for 8K. CONSUMES CREDITS.',
       inputSchema: {
-        prompt: z.string().min(1).max(4000).describe('Detailed visual prompt or edit instruction'),
+        prompt: z.string().min(1).describe('Visual prompt or edit instruction. Check get_model for model-specific character limits.'),
         model: z.string().max(120).optional().describe('Model ID or alias (defaults to nano-banana-3). Call search_models(category="image") to browse.'),
         size: z.string().max(32).optional().describe('Resolution tier (1K/2K/4K/8K for Nano Banana 3, or auto/1024x1024/1536x1024 for GPT Image)'),
         aspect_ratio: z.string().max(16).optional().describe('Aspect ratio, e.g. 1:1, 16:9, 9:16, 3:2, 2:3, 4:5, 21:9'),
@@ -513,9 +520,9 @@ export function createBrioiMcpServer(options = {}) {
         frame_count: z.number().int().min(2).max(16).optional(),
         frame_duration_ms: z.number().int().min(20).max(2000).optional(),
         style: z.string().max(200).optional(),
-        negative_prompt: z.string().max(2000).optional(),
-        source_urls: z.array(z.union([z.string().url(), z.object({ url: z.string().url(), mimeType: z.enum(['image/png','image/jpeg','image/webp','image/gif']) })])).max(10).optional().describe('Public HTTPS reference image URLs for editing/style transfer'),
-        source_paths: z.array(z.string()).max(10).optional().describe('Local file paths (local stdio mode only; in remote mode use prepare_upload + source_urls)'),
+        negative_prompt: z.string().optional(),
+        source_urls: z.array(z.union([z.string().url(), z.object({ url: z.string().url(), mimeType: z.enum(['image/png','image/jpeg','image/webp','image/gif']) })])).optional().describe('Public HTTPS image URLs. Combined with source_paths, subject to get_model mediaParameters.maxRefImages.'),
+        source_paths: z.array(z.string()).optional().describe('Local file paths (local stdio mode only; in remote mode use prepare_upload + source_urls)'),
         dry_run: z.boolean().optional().default(false).describe('If true, validate inputs and return cost estimate without charging or submitting'),
         max_cost_usd: z.number().positive().optional().describe('Abort without charging if estimated USD cost exceeds this cap'),
         confirm_high_cost: z.boolean().optional().default(false).describe('Required for 8K images or high-cost batches'),
@@ -534,14 +541,14 @@ export function createBrioiMcpServer(options = {}) {
           return { isError: true, content: [{ type: 'text', text: `Unknown image model "${params.model}". Call search_models(category="image") first.` }] }
         }
         const refs = (params.source_paths?.length || 0) + (params.source_urls?.length || 0)
-        if (!params.prompt.trim()) throw new Error('Image prompt required')
+        checkPrompt(spec, params.prompt)
+        checkImageCount(spec, refs)
         if (spec.protocol === 'gemini_sync' && !spec.requiresInlineRefForSizes?.includes((params.size || spec.defaultSize).toUpperCase())) {
           for (const ref of params.source_urls || []) {
             const mime = ref.mimeType || inferReferenceMime(ref.url || ref)
             if (!mime?.startsWith('image/')) throw new Error('Provide {url, mimeType} for image URLs without a known image extension.')
           }
         }
-        if (refs > (spec.maxRefImages ?? 10)) throw new Error('Too many reference images')
         if (!isStdio && params.source_paths?.length) throw new Error('Remote mode requires uploaded source_urls.')
         if (params.output_format === 'gif' && !spec.id.startsWith('gpt-image-2.6-')) throw new Error('GIF requires GPT Image 2.6')
         if ((params.frame_count || params.frame_duration_ms) && params.output_format !== 'gif') throw new Error('Frame options require GIF')
@@ -876,13 +883,13 @@ export function createBrioiMcpServer(options = {}) {
       title: 'Generate AI video (async)',
       description: 'Submit an asynchronous video generation task across Seedance 2.6/2.5, Kling 4.5 Preview (supports 480p->1080p finalize_task_id), Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0, and Gemini Omni. Returns task_id immediately. Supports dry_run: true and max_cost_usd guard. CONSUMES CREDITS.',
       inputSchema: {
-        prompt: z.string().max(4000).optional().describe('Detailed video prompt (required unless finalizing an existing Kling 480p draft)'),
+        prompt: z.string().optional().describe('Required except for Kling draft finalization or Wan 3.0 with media. HappyWan and HappyWan Prime accept up to 20000 Unicode characters. See get_model mediaParameters.maxPromptChars for other models.'),
         model: z.string().max(120).optional().describe('Model ID or alias (defaults to seedance-2-5-flash; e.g. doubao-seedance-2-6-261215, kling-4.5-preview, muse-video-2.0, pixverse-v7, happywan)'),
         duration: z.number().int().min(1).max(60).optional().describe('Clip duration in seconds (default varies by model)'),
         resolution: z.string().max(16).optional().describe('Resolution, e.g. 480p, 720p, 1080p, 2k, 4k'),
         aspect_ratio: z.string().max(16).optional().describe('Aspect ratio, e.g. 16:9, 9:16, 1:1, 21:9'),
-        first_frame: z.string().optional().describe('First-frame image HTTPS URL (or local path in stdio mode)'),
-        last_frame: z.string().optional().describe('Last-frame image HTTPS URL (or local path in stdio mode)'),
+        first_frame: z.string().trim().min(1).optional().describe('First-frame image HTTPS URL (or local path in stdio mode)'),
+        last_frame: z.string().trim().min(1).optional().describe('Last-frame image HTTPS URL (or local path in stdio mode)'),
         reference_video_seconds: z.number().positive().max(360).optional(),
         mute_voice: z.boolean().optional(),
         camera_motion: z.string().max(100).optional(),
@@ -904,10 +911,6 @@ export function createBrioiMcpServer(options = {}) {
           })
         }
 
-        if (!params.prompt || !params.prompt.trim()) {
-          return { isError: true, content: [{ type: 'text', text: 'prompt is required unless finalize_task_id is provided.' }] }
-        }
-
         const [mediaCatalog, pricingData] = await Promise.all([
           loadMediaCatalog({ fetchImpl }),
           loadPricing({ fetchImpl }),
@@ -917,6 +920,7 @@ export function createBrioiMcpServer(options = {}) {
           return { isError: true, content: [{ type: 'text', text: `Unknown video model "${params.model}". Call search_models(category="video") first.` }] }
         }
 
+        checkPrompt(spec, params.prompt, params.first_frame || params.last_frame || params.reference_files?.length)
         params = videoParams(spec, params)
         if (params.reference_video_seconds && !params.has_reference_video) throw new Error('reference_video_seconds requires a video in reference_files')
         if (!isStdio && [params.first_frame, params.last_frame, ...(params.reference_files || [])].some(ref => ref && !/^https:\/\//i.test(ref.url || ref))) {
@@ -986,7 +990,7 @@ export function createBrioiMcpServer(options = {}) {
         max_cost_usd: z.number().positive().optional().describe('Threshold on estimated cost only, final audio duration may differ'),
         confirm_high_cost: z.boolean().optional().default(false),
         dubbing_config: z.object({ target_language: z.string().trim().min(1).max(40) }).passthrough().optional(),
-        prompt: z.string().min(1).max(4000).optional().describe('Text to speak (for TTS) or audio/SFX/music script (for Seed Audio 1.5)'),
+        prompt: z.string().min(1).optional().describe('Text to speak (for TTS) or audio/SFX/music script (for Seed Audio 1.5)'),
         model: z.enum(['seed-audio-1.5', 'gemini-3.8-flash-tts']).optional().default('seed-audio-1.5'),
         voice: z.string().max(40).optional().describe('Voice name for gemini-3.8-flash-tts (e.g. Kore, Puck, Zephyr, Aoede, Charon)'),
         style: z.string().max(200).optional().describe('Speaking tone hint for gemini-3.8-flash-tts'),
@@ -1116,8 +1120,8 @@ export function createBrioiMcpServer(options = {}) {
       description: 'Send a single non-streaming test prompt to any Brioi language model (e.g. claude-sonnet-5-5, gpt-6.3-astra, gemini-4-neon, deepseek-v4.1-flash-1214, qwen4-max) to test quality, latency, and token usage. For development/evaluation only — call the Brioi REST API directly in production apps. CONSUMES CREDITS.',
       inputSchema: {
         model: z.string().min(1).max(120).describe('LLM model ID from search_models(category="language")'),
-        prompt: z.string().max(12000).optional().describe('User message text'),
-        system: z.string().max(4000).optional().describe('Optional system instruction'),
+        prompt: z.string().max(12000).optional().describe('Quick test only, up to 12000 UTF-16 code units. Use the chat API for longer inputs.'),
+        system: z.string().max(4000).optional().describe('Quick test only, up to 4000 UTF-16 code units. Use the chat API for longer instructions.'),
         max_tokens: z.number().int().min(16).max(4096).optional().default(1024),
         temperature: z.number().min(0).max(2).optional(),
       },

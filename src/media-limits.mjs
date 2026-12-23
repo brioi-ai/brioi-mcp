@@ -1,0 +1,50 @@
+// Zod's string.max counts UTF-16 code units. Count the text sent to the API
+// after trimming it, once the canonical model (including aliases) is known.
+export function checkPrompt(spec, prompt, hasMedia = false) {
+  const text = (prompt ?? '').trim()
+  if (!text && spec.promptOptionalWithMedia && hasMedia) return
+  if (!text) throw new Error(spec.id + ' requires a non-empty prompt')
+  if (!spec.minPromptChars && !spec.maxPromptChars) return
+  let length = 0
+  for (const _ of text) length++
+  const min = spec.minPromptChars ?? 1
+  if (length < min || length > spec.maxPromptChars) {
+    throw new Error(`${spec.id} prompt requires ${min}–${spec.maxPromptChars} Unicode characters (received ${length}).`)
+  }
+}
+
+function checkCount(spec, label, count, max) {
+  if (max != null && count > max) {
+    throw new Error(`${spec.id} accepts at most ${max} ${label} (received ${count}).`)
+  }
+}
+
+export function checkImageCount(spec, count) {
+  if (count && count < spec.minRefImagesIfPresent) {
+    throw new Error(`${spec.id} requires at least ${spec.minRefImagesIfPresent} reference images or none.`)
+  }
+  checkCount(spec, 'reference images', count, spec.maxRefImages ?? (spec.kind === 'video' ? 70 : 10))
+}
+
+// Count both frames and ordinary files before any upload, including repeats.
+export function checkVideoReferences(spec, params, types) {
+  const frames = Number(!!params.first_frame) + Number(!!params.last_frame)
+  if (spec.id.startsWith('wan3.0-') && params.last_frame && !params.first_frame) {
+    throw new Error('Wan requires first_frame before last_frame.')
+  }
+  if (frames && types.length && spec.exclusiveFrames) {
+    throw new Error(spec.id + ' cannot mix first_frame/last_frame with reference_files')
+  }
+  if (frames && spec.supportsFirstLastFrame === false && !spec.supportsFirstFrameOnly) {
+    throw new Error(spec.id + ' does not support strict frames. Use reference_files.')
+  }
+  if (params.last_frame && spec.supportsFirstFrameOnly) throw new Error('Only first_frame is supported')
+  const videos = types.filter(t => t === 'video').length
+  const audios = types.filter(t => t === 'audio').length
+  const images = types.length - videos - audios + frames
+  checkImageCount(spec, images)
+  if (videos) checkCount(spec, 'images with video', images, spec.maxRefImagesWithVideo)
+  checkCount(spec, 'reference videos', videos, spec.supportsRefVideo === false ? 0 : spec.maxRefVideos)
+  checkCount(spec, 'reference audio files', audios, spec.supportsRefAudio === false ? 0 : spec.maxRefAudios)
+  checkCount(spec, 'reference files', types.length + frames, spec.maxRefFiles ?? 70)
+}
