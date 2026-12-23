@@ -875,15 +875,16 @@ export async function submitVideoTask(spec, params, {
   async function addRef(input, role = '') {
     const raw = String(input?.url || input || '').trim()
     if (!raw) return
+    const type = role ? 'image' : referenceType(input)
     if (/^https?:\/\//i.test(raw)) {
-      const type = role ? 'image' : referenceType(input)
       uploadedRefs.push({ type, url: raw, ...(role ? { role } : {}) })
       return
     }
     if (!allowLocalFiles) {
       throw new Error(`Remote MCP server cannot read local path "${raw}". Call prepare_upload first to upload the file and pass its HTTPS publicUrl.`)
     }
-    const uploaded = await uploadLocalMediaFile(raw, { apiKey, baseUrl, fetchImpl, signal })
+    // Keep local file contents consistent with the type used for validation and pricing.
+    const uploaded = await uploadLocalMediaFile(raw, { apiKey, baseUrl, fetchImpl, signal, allowedCategories: [type] })
     uploadedRefs.push({ type: uploaded.category, url: uploaded.url, ...(role ? { role } : {}) })
   }
 

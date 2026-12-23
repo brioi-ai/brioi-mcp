@@ -26,13 +26,39 @@ export function checkImageCount(spec, count) {
   checkCount(spec, 'reference images', count, spec.maxRefImages ?? (spec.kind === 'video' ? 70 : 10))
 }
 
+// Apply these rules to canonical IDs even when a remote catalog omits them.
+const seedanceFrames = new Set([
+  'seedance-2-0', 'seedance-2-0-fast', 'seedance-2-0-mini',
+  'seedance-2-5', 'seedance-2-5-flash', 'seedance-2-6', 'seedance-2-6-flash',
+])
+
+export function videoReferenceRules(id) {
+  if (seedanceFrames.has(id) || id === 'gemini-omni-1.2-flash') {
+    return { exclusiveFrames: true, lastFrameRequiresFirst: true }
+  }
+  if (id === 'minimax-h3') return { exclusiveFrames: true }
+  if (id?.startsWith('wan3.0-')) return { lastFrameRequiresFirst: true }
+  if (id === 'happywan-prime') return { maxBillableReferenceVideoSeconds: 45 }
+  if (id === 'pixverse-v7') return { maxBillableReferenceVideoSeconds: 30 }
+  return {}
+}
+
+// A reference rate alone does not imply input seconds are billed.
+// null means the reference duration is unknown or invalid, never a free input.
+export function billableReferenceSeconds(id, hasVideo, seconds) {
+  const max = videoReferenceRules(id).maxBillableReferenceVideoSeconds
+  if (!hasVideo || !max) return 0
+  return Number.isFinite(seconds) && seconds > 0 && seconds <= max ? seconds : null
+}
+
 // Count both frames and ordinary files before any upload, including repeats.
 export function checkVideoReferences(spec, params, types) {
   const frames = Number(!!params.first_frame) + Number(!!params.last_frame)
-  if (spec.id.startsWith('wan3.0-') && params.last_frame && !params.first_frame) {
-    throw new Error('Wan requires first_frame before last_frame.')
+  const rules = videoReferenceRules(spec.id)
+  if (params.last_frame && !params.first_frame && (rules.lastFrameRequiresFirst || spec.lastFrameRequiresFirst)) {
+    throw new Error(spec.id + ' requires first_frame before last_frame.')
   }
-  if (frames && types.length && spec.exclusiveFrames) {
+  if (frames && types.length && (rules.exclusiveFrames || spec.exclusiveFrames)) {
     throw new Error(spec.id + ' cannot mix first_frame/last_frame with reference_files')
   }
   if (frames && spec.supportsFirstLastFrame === false && !spec.supportsFirstFrameOnly) {
@@ -47,4 +73,7 @@ export function checkVideoReferences(spec, params, types) {
   checkCount(spec, 'reference videos', videos, spec.supportsRefVideo === false ? 0 : spec.maxRefVideos)
   checkCount(spec, 'reference audio files', audios, spec.supportsRefAudio === false ? 0 : spec.maxRefAudios)
   checkCount(spec, 'reference files', types.length + frames, spec.maxRefFiles ?? 70)
+  if (billableReferenceSeconds(spec.id, videos > 0, params.reference_video_seconds) === null) {
+    throw new Error(`${spec.id} requires reference_video_seconds, the total duration of all reference videos (up to ${rules.maxBillableReferenceVideoSeconds}s).`)
+  }
 }

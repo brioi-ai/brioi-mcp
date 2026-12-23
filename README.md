@@ -122,6 +122,8 @@ Call `get_model` with the model ID or alias. Its `mediaParameters` includes know
 
 - [HappyWan and Prime](https://docs.brioi.com/2556108m0.md) accept up to 20,000 characters. [Kling 4.5 Preview](https://docs.brioi.com/2567165m0.md) accepts 22,000, [Kling 4.0 and Flash](https://docs.brioi.com/2555690m0.md) 11,000, and [MAGI-2](https://docs.brioi.com/2552246m0.md) 15,000. [Seedream 5.0 Pro](https://docs.brioi.com/2552235m0.md) requires 3–2,000. MCP counts Unicode code points after trimming surrounding whitespace. It rejects overlong prompts without truncating them.
 - Count image paths and URLs together. [GPT Image](https://docs.brioi.com/2552232m0.md) supports 16 references. [Nano Banana Pro and Nano Banana 2](https://docs.brioi.com/2552233m0.md) support 14 and 5 respectively.
+- When using reference videos with [HappyWan Prime](https://docs.brioi.com/2556108m0.md) or [PixVerse V7](https://docs.brioi.com/2567878m0.md), set `reference_video_seconds` to the combined input duration (up to 45s or 30s respectively). Keep `duration` set to the output length. A 10s input and 5s output are billed for 15s. Estimates use the supplied duration. The initial hold may be higher.
+- For Seedance 2.0, 2.5, 2.6, Gemini Omni 1.2 Flash and MiniMax H3, use either strict frames or `reference_files` in one request. Seedance and Gemini Omni require `first_frame` with `last_frame`. MiniMax H3 also accepts a standalone `last_frame`.
 - After upgrading a local server, restart it and refresh the client's tool list if it still shows the old 4,000-character limit.
 
 ## Development & Verification

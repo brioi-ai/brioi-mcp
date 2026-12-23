@@ -92,3 +92,15 @@ test('wallet guardrails enforce max_cost_usd and high-cost confirmations', () =>
   })
   assert.equal(confirmed.blocked, false)
 })
+
+test('input duration billing is independent of reference tier selection', () => {
+  const rates = { billing: 'per_second', perSecondUsd: { '*': 0.2 }, referenceVideoPerSecondUsd: { '*': 0.1 } }
+  const params = { duration: 5, count: 2, reference_video_seconds: 2.5 }
+  const prime = { id: 'happywan-prime', ...rates }
+  assert.equal(estimateModelCost(prime, params).estimatedUsd, 1.5)
+  assert.equal(estimateModelCost(prime, { duration: 5 }).estimatedUsd, 1)
+  assert.equal(estimateModelCost(prime, { has_reference_video: true }).estimatedUsd, null)
+  for (const id of ['seedance-2-5', 'happywan', 'magi-2']) {
+    assert.equal(estimateModelCost({ ...rates, id }, params).estimatedUsd, 1)
+  }
+})

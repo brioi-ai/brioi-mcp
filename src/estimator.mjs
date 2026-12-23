@@ -1,3 +1,5 @@
+import { billableReferenceSeconds } from './media-limits.mjs'
+
 const DEFAULT_USD_EXCHANGE_RATE = 6.6667
 
 function roundMoney(value, digits = 4) {
@@ -124,7 +126,10 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
     const audio = model.id === 'seed-audio-1.5'
     const mode = params.video_url ? 'video_reference_to_audio' : (params.mode || params.resolution || 'text_to_audio')
     const tierHint = audio ? (audioRates[mode] || mode) : params.resolution
-    const useRef = hasVideo && model.referenceVideoPerSecondCny
+    const referenceVideoSeconds = billableReferenceSeconds(model.id, hasVideo, params.reference_video_seconds)
+    if (referenceVideoSeconds === null) return unknown(model, 'Provide valid total reference_video_seconds for this model.')
+    const billableSeconds = seconds + referenceVideoSeconds
+    const useRef = hasVideo && (model.referenceVideoPerSecondCny || model.referenceVideoPerSecondUsd || model.id === 'happywan-prime')
     const usdPick = pickRateFromMap(useRef ? model.referenceVideoPerSecondUsd : model.perSecondUsd, tierHint)
     const cnyPick = pickRateFromMap(useRef ? model.referenceVideoPerSecondCny : model.perSecondCny, tierHint)
     if (!usdPick && !cnyPick) return unknown(model, 'No matching rate. Choose an explicit supported resolution or audio mode.')
@@ -139,10 +144,11 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
       billing,
       tier: usdPick?.tier || cnyPick?.tier || 'default',
       seconds, count,
+      ...(referenceVideoSeconds ? { referenceVideoSeconds, billableSeconds } : {}),
       unitUsd: roundMoney(unitUsd, 5),
       unitCny: roundMoney(unitCny, 4),
-      estimatedUsd: roundMoney(unitUsd * seconds * count, 8),
-      estimatedCny: roundMoney(unitCny * seconds * count, 8),
+      estimatedUsd: roundMoney(unitUsd * billableSeconds * count, 8),
+      estimatedCny: roundMoney(unitCny * billableSeconds * count, 8),
       officialReference: model.officialReference || null,
     }
   }

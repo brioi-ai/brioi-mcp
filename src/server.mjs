@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { validateImageOptions } from './midjourney.mjs'
-import { checkImageCount, checkPrompt } from './media-limits.mjs'
+import { checkImageCount, checkPrompt, videoReferenceRules } from './media-limits.mjs'
 import {
   assertSafeRemoteUrl,
   buildMediaViewUrl,
@@ -44,6 +44,10 @@ import {
   saveImageBytes,
   saveVideoBytes,
 } from './media-store.mjs'
+
+const referenceVideoSecondsSchema = z.number().positive().max(360).optional().describe(
+  'Total duration of all reference videos per output. Required with video inputs for HappyWan Prime (up to 45s) and PixVerse V7 (up to 30s). Exclude output duration.',
+)
 
 export const SERVER_NAME = 'brioi-mcp'
 export const SERVER_VERSION = '1.0.5'
@@ -257,7 +261,7 @@ export function createBrioiMcpServer(options = {}) {
               asOfDate: pricingData?.asOfDate || null,
               pricing: pModel && mSpec?.protocol === 'midjourney' ? { ...pModel, supportedProtocols: ['midjourney'] } : pModel || null,
               pricingStale: !!pricingData?.stale,
-              mediaParameters: mSpec || null,
+              mediaParameters: mSpec ? { ...mSpec, ...videoReferenceRules(mSpec.id) } : null,
               portraitNote: /seedance/i.test(pModel?.id || mSpec?.id || '')
                 ? 'Human portrait references on Seedance are processed automatically by the gateway without separate manual whitelisting; callers remain responsible for portrait consent and compliance.'
                 : undefined,
@@ -284,7 +288,7 @@ export function createBrioiMcpServer(options = {}) {
         count: z.number().int().min(1).max(100).optional().default(1).describe('Number of images or calls'),
         mode: z.enum(['text_to_audio', 'reference_to_audio', 'video_reference_to_audio', 'separate_audio', 'dubbing_video']).optional(),
         reference_count: z.number().int().min(0).optional().describe('Input image count. See get_model for the selected model’s limit.'),
-        reference_video_seconds: z.number().positive().max(360).optional().describe('Total reference video seconds per output'),
+        reference_video_seconds: referenceVideoSecondsSchema,
         input_tokens: z.number().int().min(0).optional().describe('LLM total input tokens'),
         cached_input_tokens: z.number().int().min(0).optional().describe('LLM prompt-cache-read input tokens'),
         output_tokens: z.number().int().min(0).optional().describe('LLM output tokens'),
@@ -894,7 +898,7 @@ export function createBrioiMcpServer(options = {}) {
         aspect_ratio: z.string().max(16).optional().describe('Aspect ratio, e.g. 16:9, 9:16, 1:1, 21:9'),
         first_frame: z.string().trim().min(1).optional().describe('First-frame image HTTPS URL (or local path in stdio mode)'),
         last_frame: z.string().trim().min(1).optional().describe('Last-frame image HTTPS URL (or local path in stdio mode)'),
-        reference_video_seconds: z.number().positive().max(360).optional(),
+        reference_video_seconds: referenceVideoSecondsSchema,
         mute_voice: z.boolean().optional(),
         camera_motion: z.string().max(100).optional(),
         style_preset: z.string().max(200).optional(),
