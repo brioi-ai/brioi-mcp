@@ -104,7 +104,7 @@ test('video counts include typed URLs, frames and per-type and aggregate ceiling
   const { posts, call } = await connect(t)
   const run = (model, reference_files, opts = {}) => call('generate_video', { model, prompt: 'ok', dry_run: true, reference_files, ...opts })
   const full = [...refs(50), ...refs(10, 'mp4'), ...refs(10, 'wav')]
-  assert.equal(body(await run('happywan', full)).charged, false)
+  assert.equal(body(await run('happywan', full, { reference_video_seconds: 20 })).charged, false)
   assert.ok((await run('happywan-prime', refs(51))).isError)
   assert.ok((await run('happywan', refs(1), { first_frame: refs(1)[0] })).isError)
   assert.ok((await run('happywan', Array(11).fill({ url: 'https://example.org/ref', type: 'video' }))).isError)
@@ -131,6 +131,9 @@ test('Wan 3.0 alone can omit the prompt when media is supplied', async t => {
 })
 
 const videoPricing = { models: [
+  { id: 'happywan', category: 'video', billing: 'per_second',
+    perSecondUsd: { '720p': 0.0441 }, perSecondCny: { '720p': 0.294 },
+    referenceVideoPerSecondUsd: { '720p': 0.0441 }, referenceVideoPerSecondCny: { '720p': 0.294 } },
   { id: 'happywan-prime', category: 'video', billing: 'per_second',
     perSecondUsd: { '720p': 0.0763269 }, perSecondCny: { '720p': 0.508846 },
     referenceVideoPerSecondUsd: { '720p': 0.0457962 }, referenceVideoPerSecondCny: { '720p': 0.305308 } },
@@ -140,7 +143,11 @@ const videoPricing = { models: [
 
 test('reference seconds count once per output in estimates, dry runs and the submission budget', async t => {
   const { posts, call } = await connect(t, 'remote', videoPricing)
-  for (const [model, usd, cny] of [['万相高级', 0.686943, 4.57962], ['pixverse-v7', 0.633, 4.224]]) {
+  for (const [model, usd, cny, cap] of [
+    ['万相', 0.6615, 4.41, 0.30],
+    ['万相高级', 0.8395965, 5.59731, 0.75],
+    ['pixverse-v7', 0.633, 4.224, 0.30],
+  ]) {
     const quote = { model, duration: 5, resolution: '720p', reference_video_seconds: 10 }
     const estimated = body(await call('estimate_cost', quote))
     assert.equal(estimated.estimatedUsd, usd)
@@ -154,7 +161,7 @@ test('reference seconds count once per output in estimates, dry runs and the sub
     assert.equal(dry.estimate.estimatedUsd, usd)
     assert.equal(dry.duration, 5)
     const before = posts.length
-    const blocked = await call('generate_video', { ...args, max_cost_usd: 0.30 })
+    const blocked = await call('generate_video', { ...args, max_cost_usd: cap })
     assert.ok(blocked.isError)
     assert.match(blocked.content[0].text, /max_cost_usd/)
     assert.equal(posts.length, before)
@@ -168,7 +175,7 @@ test('reference seconds count once per output in estimates, dry runs and the sub
 
 test('reference durations are required only for billed video inputs and bounded by model', async t => {
   const { posts, call } = await connect(t, 'stdio', videoPricing)
-  for (const [model, max] of [['happywan-prime', 45], ['pixverse-v7', 30]]) {
+  for (const [model, max] of [['happywan', 45], ['happywan-prime', 45], ['pixverse-v7', 30]]) {
     const spec = body(await call('get_model', { model })).mediaParameters
     assert.equal(spec.maxBillableReferenceVideoSeconds, max)
     const args = { model, prompt: 'test', confirm_high_cost: true, reference_files: ['/missing.mp4'] }
@@ -184,6 +191,29 @@ test('reference durations are required only for billed video inputs and bounded 
     assert.ok((await call('generate_video', { ...args, reference_files: refs(1), reference_video_seconds: 2 })).isError)
     assert.ok((await call('estimate_cost', { model, reference_video_seconds: max + 1 })).isError)
   }
+  assert.equal(posts.length, 0)
+})
+
+test('HappyWan checks the combined minimum for all video clips before upload or submission', async t => {
+  const { posts, call } = await connect(t, 'stdio', videoPricing)
+  for (const model of ['happywan', 'happywan-prime']) {
+    const spec = body(await call('get_model', { model })).mediaParameters
+    assert.equal(spec.minRefVideoSecondsPerClip, 2)
+    assert.ok((await call('estimate_cost', { model, reference_video_seconds: 1.99 })).isError)
+    body(await call('estimate_cost', { model, reference_video_seconds: 2 }))
+    const args = { model, prompt: 'test', confirm_high_cost: true,
+      reference_files: ['/missing.mp4', { url: 'https://example.org/clip', type: 'video' }, ...refs(1), ...refs(1, 'wav')] }
+    for (const dry_run of [true, false]) {
+      for (const reference_video_seconds of [1, 3.99]) {
+        const error = await call('generate_video', { ...args, dry_run, reference_video_seconds })
+        assert.ok(error.isError)
+        assert.match(error.content[0].text, /reference_video_seconds.*4/)
+      }
+    }
+    const ok = body(await call('generate_video', { ...args, dry_run: true, reference_video_seconds: 4 }))
+    assert.equal(ok.estimate.billableSeconds, 9)
+  }
+  body(await call('estimate_cost', { model: 'pixverse-v7', reference_video_seconds: 1 }))
   assert.equal(posts.length, 0)
 })
 

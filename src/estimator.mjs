@@ -15,6 +15,14 @@ function pickRateFromMap(map, hint) {
   return key && Number(map[key]) > 0 ? { tier: key, rate: Number(map[key]) } : null
 }
 
+function secondRate(model, tier, exchange, reference) {
+  const prefix = reference ? 'referenceVideoPerSecond' : 'perSecond'
+  const usd = pickRateFromMap(model[prefix + 'Usd'], tier)
+  const cny = pickRateFromMap(model[prefix + 'Cny'], tier)
+  if (!usd && !cny) return null
+  return { tier: usd?.tier ?? cny.tier, usd: usd?.rate ?? cny.rate / exchange, cny: cny?.rate ?? usd.rate * exchange }
+}
+
 function unknown(model, note) {
   return { model: model.id, billing: model.billing, estimatedUsd: null, estimatedCny: null, note }
 }
@@ -128,13 +136,13 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
     const tierHint = audio ? (audioRates[mode] || mode) : params.resolution
     const referenceVideoSeconds = billableReferenceSeconds(model.id, hasVideo, params.reference_video_seconds)
     if (referenceVideoSeconds === null) return unknown(model, 'Provide valid total reference_video_seconds for this model.')
-    const billableSeconds = seconds + referenceVideoSeconds
-    const useRef = hasVideo && (model.referenceVideoPerSecondCny || model.referenceVideoPerSecondUsd || model.id === 'happywan-prime')
-    const usdPick = pickRateFromMap(useRef ? model.referenceVideoPerSecondUsd : model.perSecondUsd, tierHint)
-    const cnyPick = pickRateFromMap(useRef ? model.referenceVideoPerSecondCny : model.perSecondCny, tierHint)
-    if (!usdPick && !cnyPick) return unknown(model, 'No matching rate. Choose an explicit supported resolution or audio mode.')
-    const unitUsd = usdPick?.rate ?? cnyPick.rate / rate
-    const unitCny = cnyPick?.rate ?? unitUsd * rate
+    // Seedance and MAGI select an output tier. HappyWan prices the input separately.
+    const hasRefRate = !!(model.referenceVideoPerSecondCny || model.referenceVideoPerSecondUsd)
+    const output = secondRate(model, tierHint, rate, hasVideo && !referenceVideoSeconds && hasRefRate)
+    if (!output) return unknown(model, 'No matching rate. Choose an explicit supported resolution or audio mode.')
+    const input = referenceVideoSeconds && (hasRefRate || model.id === 'happywan-prime')
+      ? secondRate(model, tierHint, rate, true) : output
+    if (!input) return unknown(model, 'Missing reference video price for this resolution.')
     if (hasVideo && model.id === 'muse-video-2.0') {
       return unknown(model, 'Muse reference video charges depend on group and input duration. Check the key group before submitting.')
     }
@@ -142,13 +150,16 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
       model: model.id,
       name: model.name,
       billing,
-      tier: usdPick?.tier || cnyPick?.tier || 'default',
+      tier: output.tier,
       seconds, count,
-      ...(referenceVideoSeconds ? { referenceVideoSeconds, billableSeconds } : {}),
-      unitUsd: roundMoney(unitUsd, 5),
-      unitCny: roundMoney(unitCny, 4),
-      estimatedUsd: roundMoney(unitUsd * billableSeconds * count, 8),
-      estimatedCny: roundMoney(unitCny * billableSeconds * count, 8),
+      ...(referenceVideoSeconds ? {
+        referenceVideoSeconds, billableSeconds: seconds + referenceVideoSeconds,
+        referenceUnitUsd: roundMoney(input.usd, 8), referenceUnitCny: roundMoney(input.cny, 8),
+      } : {}),
+      unitUsd: roundMoney(output.usd, 8),
+      unitCny: roundMoney(output.cny, 8),
+      estimatedUsd: roundMoney((output.usd * seconds + input.usd * referenceVideoSeconds) * count, 8),
+      estimatedCny: roundMoney((output.cny * seconds + input.cny * referenceVideoSeconds) * count, 8),
       officialReference: model.officialReference || null,
     }
   }

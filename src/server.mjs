@@ -46,11 +46,11 @@ import {
 } from './media-store.mjs'
 
 const referenceVideoSecondsSchema = z.number().positive().max(360).optional().describe(
-  'Total duration of all reference videos per output. Required with video inputs for HappyWan Prime (up to 45s) and PixVerse V7 (up to 30s). Exclude output duration.',
+  'Total duration of all reference videos per output. Required with video inputs for HappyWan and HappyWan Prime (at least 2s per clip, up to 45s total) and PixVerse V7 (up to 30s). Exclude output duration.',
 )
 
 export const SERVER_NAME = 'brioi-mcp'
-export const SERVER_VERSION = '1.0.5'
+export const SERVER_VERSION = '1.0.6'
 
 function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
   const header = Buffer.alloc(44)

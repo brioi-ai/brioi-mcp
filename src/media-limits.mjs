@@ -38,17 +38,20 @@ export function videoReferenceRules(id) {
   }
   if (id === 'minimax-h3') return { exclusiveFrames: true }
   if (id?.startsWith('wan3.0-')) return { lastFrameRequiresFirst: true }
-  if (id === 'happywan-prime') return { maxBillableReferenceVideoSeconds: 45 }
+  if (id === 'happywan' || id === 'happywan-prime') {
+    return { minRefVideoSecondsPerClip: 2, maxBillableReferenceVideoSeconds: 45 }
+  }
   if (id === 'pixverse-v7') return { maxBillableReferenceVideoSeconds: 30 }
   return {}
 }
 
 // A reference rate alone does not imply input seconds are billed.
 // null means the reference duration is unknown or invalid, never a free input.
-export function billableReferenceSeconds(id, hasVideo, seconds) {
-  const max = videoReferenceRules(id).maxBillableReferenceVideoSeconds
+export function billableReferenceSeconds(id, hasVideo, seconds, clips = 1) {
+  const { minRefVideoSecondsPerClip = 0, maxBillableReferenceVideoSeconds: max } = videoReferenceRules(id)
   if (!hasVideo || !max) return 0
-  return Number.isFinite(seconds) && seconds > 0 && seconds <= max ? seconds : null
+  const min = minRefVideoSecondsPerClip * clips
+  return Number.isFinite(seconds) && seconds > 0 && seconds >= min && seconds <= max ? seconds : null
 }
 
 // Count both frames and ordinary files before any upload, including repeats.
@@ -73,7 +76,9 @@ export function checkVideoReferences(spec, params, types) {
   checkCount(spec, 'reference videos', videos, spec.supportsRefVideo === false ? 0 : spec.maxRefVideos)
   checkCount(spec, 'reference audio files', audios, spec.supportsRefAudio === false ? 0 : spec.maxRefAudios)
   checkCount(spec, 'reference files', types.length + frames, spec.maxRefFiles ?? 70)
-  if (billableReferenceSeconds(spec.id, videos > 0, params.reference_video_seconds) === null) {
-    throw new Error(`${spec.id} requires reference_video_seconds, the total duration of all reference videos (up to ${rules.maxBillableReferenceVideoSeconds}s).`)
+  if (billableReferenceSeconds(spec.id, videos > 0, params.reference_video_seconds, videos) === null) {
+    const min = (rules.minRefVideoSecondsPerClip ?? 0) * videos
+    const range = min ? `${min}–${rules.maxBillableReferenceVideoSeconds}s` : `up to ${rules.maxBillableReferenceVideoSeconds}s`
+    throw new Error(`${spec.id} requires reference_video_seconds, the total duration of ${videos} reference video(s) (${range}).`)
   }
 }
