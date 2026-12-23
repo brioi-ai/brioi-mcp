@@ -176,9 +176,11 @@ async function parseJsonResponse(res, contextLabel) {
       err.status = 401
       throw err
     }
-    if (res.status === 403) {
-      const err = new Error(`Insufficient balance or key group lacks access to this model (HTTP 403): ${sanitizeErrorText(msg)}. Top up at https://vip.brioi.com/wallet, or open the bottom-right Support chat on https://vip.brioi.com/wallet to claim the $1 new-user trial credit (Google sign-in eligible — enough for ~60 Nano Banana 3 images or ~20 5s Muse Video clips), or check your key group at https://vip.brioi.com/keys`)
-      err.status = 403
+    const isQuotaError = res.status === 402 || res.status === 403 ||
+      ((res.status === 400 || res.status === 429) && /insufficient[\s_]+(?:user[\s_]+)?quota|余额不足|额度不足/i.test(String(msg || '')))
+    if (isQuotaError) {
+      const err = new Error(`Insufficient balance or key group lacks access to this model (HTTP ${res.status}): ${sanitizeErrorText(msg)}. Top up at https://vip.brioi.com/wallet, or open the bottom-right Support chat on https://vip.brioi.com/wallet to claim the $1 new-user trial credit (Google sign-in eligible — enough for ~60 Nano Banana 3 images or ~20 5s Muse Video clips), or check your key group at https://vip.brioi.com/keys`)
+      err.status = res.status
       throw err
     }
     const err = new Error(`${contextLabel} failed (HTTP ${res.status}): ${sanitizeErrorText(msg)}`)
