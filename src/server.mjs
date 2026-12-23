@@ -50,7 +50,7 @@ const referenceVideoSecondsSchema = z.number().positive().max(360).optional().de
 )
 
 export const SERVER_NAME = 'brioi-mcp'
-export const SERVER_VERSION = '1.0.6'
+export const SERVER_VERSION = '1.0.7'
 
 function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
   const header = Buffer.alloc(44)
@@ -279,7 +279,7 @@ export function createBrioiMcpServer(options = {}) {
     'estimate_cost',
     {
       title: 'Estimate workload or task cost',
-      description: 'Deterministically estimate Brioi USD and CNY cost before running a model. Supports LLM tokens (with prompt cache read), per-second video/audio, token-billed Seedance 2.6 Ark, per-call images (1K-8K), and capped image tokens.',
+      description: 'Deterministically estimate Brioi USD and CNY cost before running a model. Supports LLM tokens (with prompt cache read), per-second video/audio, token-billed Seedance Ark, per-call images (1K-8K), and capped image tokens.',
       inputSchema: {
         model: z.string().min(1).max(120).describe('Brioi model ID or alias'),
         duration: z.number().min(1).max(360).optional().describe('Video or audio duration in seconds'),
@@ -513,7 +513,7 @@ export function createBrioiMcpServer(options = {}) {
     'generate_image',
     {
       title: 'Generate or edit AI images',
-      description: 'Generate or edit 1-4 images across Midjourney (mj_imagine produces one grid per call, mj_upscale selects U1–U4 for a separate charge), Nano Banana 3 (1K-8K), GPT Image 2/2.5/2.6 (incl. GIF), Seedream 5.5, and Muse Image 2.0. Supports dry_run: true for zero-cost price preview, max_cost_usd budget guard, and confirm_high_cost for 8K. CONSUMES CREDITS.',
+      description: 'Generate or edit 1-4 images across Recraft V4.1 Vector (SVG, 1:1, text-only), Midjourney (mj_imagine produces one grid per call, mj_upscale selects U1–U4 for a separate charge), Nano Banana 3 (1K-8K), GPT Image 2/2.5/2.6 (incl. GIF), Seedream 5.5, and Muse Image 2.0. Supports dry_run: true for zero-cost price preview, max_cost_usd budget guard, and confirm_high_cost for 8K. CONSUMES CREDITS.',
       inputSchema: {
         prompt: z.string().min(1).optional().describe('Required except for mj_upscale. Put Midjourney options such as --v 9 or --niji 8 at the end.'),
         parent_task_id: z.string().trim().min(1).max(200).optional().describe('mj_upscale only. Completed Midjourney grid ID (mj:...) from get_task.'),
@@ -574,6 +574,7 @@ export function createBrioiMcpServer(options = {}) {
                 model: spec.id,
                 protocol: spec.protocol,
                 estimate,
+                ...(!(estimate?.estimatedUsd > 0) && { warning: estimate?.note || 'Reliable price unavailable. Automatic submission is blocked.' }),
                 charged: false,
               }),
             }],
@@ -889,7 +890,7 @@ export function createBrioiMcpServer(options = {}) {
     'generate_video',
     {
       title: 'Generate AI video (async)',
-      description: 'Submit an asynchronous video generation task across Seedance 2.6/2.5, Kling 4.5 Preview (supports 480p->1080p finalize_task_id), Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0, and Gemini Omni. Returns task_id immediately. Supports dry_run: true and max_cost_usd guard. CONSUMES CREDITS.',
+      description: 'Submit an asynchronous video generation task across Seedance 2.6/2.5/2.0 (full doubao-seedance-* IDs use the native Ark endpoint), Kling 4.5 Preview (supports 480p->1080p finalize_task_id), Muse Video 2.0, PixVerse V7, HappyWan, Wan 3.0, and Gemini Omni. Returns task_id immediately. Supports dry_run: true and max_cost_usd guard. CONSUMES CREDITS.',
       inputSchema: {
         prompt: z.string().optional().describe('Required except for Kling draft finalization or Wan 3.0 with media. HappyWan and HappyWan Prime accept up to 20000 Unicode characters. See get_model mediaParameters.maxPromptChars for other models.'),
         model: z.string().max(120).optional().describe('Model ID or alias (defaults to seedance-2-5-flash; e.g. doubao-seedance-2-6-261215, kling-4.5-preview, muse-video-2.0, pixverse-v7, happywan)'),
@@ -948,6 +949,7 @@ export function createBrioiMcpServer(options = {}) {
                 resolution: params.resolution || spec.defaultResolution || '720p',
                 aspectRatio: params.aspect_ratio || spec.defaultAspectRatio || '16:9',
                 estimate,
+                ...(!(estimate?.estimatedUsd > 0) && { warning: estimate?.note || 'Reliable price unavailable. Automatic submission is blocked.' }),
                 charged: false,
               }),
             }],

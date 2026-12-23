@@ -61,6 +61,14 @@ export function checkVideoReferences(spec, params, types) {
   if (params.last_frame && !params.first_frame && (rules.lastFrameRequiresFirst || spec.lastFrameRequiresFirst)) {
     throw new Error(spec.id + ' requires first_frame before last_frame.')
   }
+  if (spec.protocol === 'video_volcengine') {
+    if (frames && params.generate_audio === false) throw new Error('Seedance frame mode requires audio')
+    if (spec.id.startsWith('doubao-seedance-2-0-') && types.length && types.every(t => t === 'audio')) {
+      throw new Error('Seedance 2.0 audio references need an image or video')
+    }
+    if (params.aspect_ratio && spec.aspectRatios && !spec.aspectRatios.includes(params.aspect_ratio)) throw new Error('Unsupported Seedance ratio')
+    if (params.aspect_ratio === 'adaptive' && !frames && !types.some(t => t !== 'audio')) throw new Error('Adaptive ratio requires a visual reference')
+  }
   if (frames && types.length && (rules.exclusiveFrames || spec.exclusiveFrames)) {
     throw new Error(spec.id + ' cannot mix first_frame/last_frame with reference_files')
   }
@@ -81,4 +89,16 @@ export function checkVideoReferences(spec, params, types) {
     const range = min ? `${min}–${rules.maxBillableReferenceVideoSeconds}s` : `up to ${rules.maxBillableReferenceVideoSeconds}s`
     throw new Error(`${spec.id} requires reference_video_seconds, the total duration of ${videos} reference video(s) (${range}).`)
   }
+}
+
+// The current Recraft source accepts square SVGs only. Reject other ratios
+// before billing and keep the original parameter when the catalog expands.
+export function validateRecraftOptions(spec, params) {
+  if (params.aspect_ratio && !spec.aspectRatios.includes(params.aspect_ratio)) {
+    throw new Error('Recraft Vector currently requires aspect_ratio ' + spec.aspectRatios.join(', '))
+  }
+  for (const key of ['quality', 'output_format', 'size', 'style', 'negative_prompt', 'frame_count', 'frame_duration_ms']) {
+    if (params[key] != null) throw new Error('Recraft Vector produces SVG and does not accept ' + key)
+  }
+  if (params.source_urls?.length || params.source_paths?.length) throw new Error('Recraft Vector is text-only')
 }

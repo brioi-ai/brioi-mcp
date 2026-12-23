@@ -152,3 +152,10 @@ MIT
 - For Kling, only a **Kling | Official** 480p draft marked `finalizable` can be upgraded. Check `finalize_before`, then preview `generate_video(finalize_task_id=..., dry_run=true)`. Get approval before confirming with `confirm_high_cost: true`. The one-time 1080p upgrade costs extra.
 - Use `get_task` for each ID in `pendingTaskIds` (including `mcp_sync:...` IDs returned automatically when a remote Nano Banana 3 render takes longer than ~40s). Keep `slots` from partial batches. Check unknown submissions in usage history before retrying. Retry only failed or unsubmitted slots. For `delivery_failed` retry retrieval using the original ID where available.
 - Cancellation stops further submissions in a batch when received. Already accepted work may still finish and incur charges. HTTP cancellation across requests requires both POSTs to reach the same worker.
+
+## Media model selection
+
+- Choose `wan3.0-video` or `wan3.0-video-prime` for Wan 3.0. Use `happywan` for HappyWan.
+- Full `doubao-seedance-*` model IDs for Seedance 2.0, 2.5 and 2.6 use the native Ark task endpoint. Keep the `vid_volc:` prefix when polling. Short `seedance-*` IDs use the standard video endpoint.
+- `recraftv4_1_vector` accepts a text prompt and currently requires a square canvas. Static SVG artwork is saved as a .svg file. Preserve the task ID if delivery fails.
+- The gateway's public pricing supplements missing image tiers for `gemini-3.1-flash-image` and `gemini-3.0-pro-image`, and missing native video quotes. Estimates use published examples and the higher listed group multiplier when the group is unknown. Actual usage determines the final charge.

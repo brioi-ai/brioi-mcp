@@ -1,3 +1,4 @@
+import { validateRecraftOptions } from './media-limits.mjs'
 // Midjourney uses native task endpoints, separate from /v1/images.
 // https://docs.brioi.com/2552236m0.md
 export function mjId(value) {
@@ -10,6 +11,7 @@ export function validateImageOptions(spec, params) {
   if (spec.id !== 'mj_upscale' && (params.parent_task_id != null || params.button != null)) {
     throw new Error('Use model mj_upscale with parent_task_id and button U1–U4.')
   }
+  if (spec.protocol === 'recraft_svg') validateRecraftOptions(spec, params)
   if (spec.protocol !== 'midjourney') {
     if (/^mj_/i.test(spec.id)) throw new Error('This action requires native Midjourney support.')
     return

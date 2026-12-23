@@ -67,6 +67,11 @@ export function quoteForRequest(pricing, model, spec, params) {
     size: params.size || spec?.defaultSize,
   }
   const estimate = estimateModelCost(model, effective, pricing?.usdExchangeRate)
+  if (model.pricingSource && estimate.estimatedUsd > 0) {
+    estimate.pricingSource = model.pricingSource
+    estimate.groupMultiplier = model.groupMultiplier
+    estimate.note = 'Estimate uses the highest published group multiplier. Final cost depends on the actual group and usage.'
+  }
   if (model.id === 'kling-4.5-preview' && model.officialRates && model.group !== 'Kling | Official') {
     // Public quotes retain the starting rate. Check the budget against both
     // published groups when the tool cannot determine the caller's group.

@@ -1,3 +1,4 @@
+import { isStaticSvg } from './static-svg.mjs'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -29,6 +30,7 @@ const EXT_TO_MIME = {
 }
 
 const MIME_TO_EXT = {
+  'image/svg+xml': 'svg',
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
@@ -216,16 +218,16 @@ export async function saveImageBytes(bytes, { mimeHint = '', outputDir = '' } = 
   if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
     throw new Error('Downloaded image bytes are empty')
   }
-  const detectedMime = requireMedia(bytes, 'image', mimeHint)
+  const detectedMime = isStaticSvg(bytes) ? 'image/svg+xml' : requireMedia(bytes, 'image', mimeHint)
   if (!detectedMime || !detectedMime.startsWith('image/')) {
-    throw new Error('Response is not a valid image (expected PNG/JPEG/WebP/GIF)')
+    throw new Error('Response is not a valid image (expected PNG/JPEG/WebP/GIF/SVG)')
   }
   const targetDir = outputDir ? resolve(outputDir) : getMediaDir()
   await ensureMediaDir(targetDir)
   const filename = makeUniqueFilename('brioi-img', detectedMime)
   const fullPath = join(targetDir, filename)
   await writeFile(fullPath, bytes, { flag: 'wx', mode: 0o600 })
-  const preview = await createPreviewImage(fullPath, bytes, detectedMime)
+  const preview = detectedMime === 'image/svg+xml' ? null : await createPreviewImage(fullPath, bytes, detectedMime)
   return { id: filename, path: fullPath, mimeType: detectedMime, size: bytes.length, preview }
 }
 

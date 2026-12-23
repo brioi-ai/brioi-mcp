@@ -1,3 +1,4 @@
+import { supplementPricing } from './public-pricing.mjs'
 import bundledMediaCatalog from '../catalog/media-catalog.json' with { type: 'json' }
 
 const DEFAULT_PRICING_URL = 'https://brioi.com/pricing/data.json'
@@ -48,7 +49,10 @@ async function fetchJsonCached(slot, url, ttlMs, { fetchImpl = fetch, timeoutMs 
         signal: AbortSignal.timeout(timeoutMs),
       })
       if (res.ok) {
-        const json = await res.json()
+        let json = await res.json()
+        if (slot === cache.pricing && url === DEFAULT_PRICING_URL) {
+          json = await supplementPricing(json, bundledMediaCatalog, fetchImpl)
+        }
         slot.value = json
         slot.expiresAt = now + ttlMs
         return json
