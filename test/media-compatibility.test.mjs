@@ -91,3 +91,26 @@ test('gateway fallback uses exact tiers and highest enabled group, never a missi
   const original = { id, name: 'Website' }
   assert.equal(mergeGatewayPricing({ ...pricing, models: [original] }, gateway, catalog).models[0], original)
 })
+
+test('kling-4.5-preview absorbs kling-4.5-multi alias, emits role=reference_image, and enforces 7-10 image 16:9 rule', () => {
+  assert.equal(pick('kling-4.5-multi')?.id, 'kling-4.5-preview')
+  assert.equal(pick('可灵4.5多图')?.id, 'kling-4.5-preview')
+  const spec = pick('kling-4.5-preview')
+  assert.equal(spec.maxRefImages, 10)
+  const sub = buildVideoSubmission(spec, { prompt: 'three characters', aspect_ratio: '9:16' }, {
+    uploadedRefs: [
+      { type: 'image', url: 'https://example.org/a.png' },
+      { type: 'image', url: 'https://example.org/b.png' },
+    ],
+  })
+  assert.deepEqual(sub.body.ref, [
+    { type: 'image', url: 'https://example.org/a.png', role: 'reference_image' },
+    { type: 'image', url: 'https://example.org/b.png', role: 'reference_image' },
+  ])
+  const kf = buildVideoSubmission(spec, { prompt: 'keyframe' }, {
+    uploadedRefs: [{ type: 'image', url: 'https://example.org/a.png', role: 'first_frame' }],
+  })
+  assert.deepEqual(kf.body.ref, [{ type: 'image', url: 'https://example.org/a.png', role: 'first_frame' }])
+  assert.throws(() => checkVideoReferences(spec, { aspect_ratio: '9:16' }, Array(7).fill('image')), /16:9/)
+  assert.doesNotThrow(() => checkVideoReferences(spec, { aspect_ratio: '16:9' }, Array(10).fill('image')))
+})

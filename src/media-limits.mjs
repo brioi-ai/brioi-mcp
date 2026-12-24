@@ -33,7 +33,7 @@ const seedanceFrames = new Set([
 ])
 
 export function videoReferenceRules(id) {
-  if (seedanceFrames.has(id) || id === 'gemini-omni-1.2-flash') {
+  if (seedanceFrames.has(id) || id === 'gemini-omni-1.2-flash' || id === 'kling-4.5-preview') {
     return { exclusiveFrames: true, lastFrameRequiresFirst: true }
   }
   if (id === 'minimax-h3') return { exclusiveFrames: true }
@@ -80,6 +80,9 @@ export function checkVideoReferences(spec, params, types) {
   const audios = types.filter(t => t === 'audio').length
   const images = types.length - videos - audios + frames
   checkImageCount(spec, images)
+  if (spec.id === 'kling-4.5-preview' && !frames && images >= 7 && (params.aspect_ratio || spec.defaultAspectRatio || '16:9') !== '16:9') {
+    throw new Error('kling-4.5-preview requires aspect_ratio "16:9" for 7–10 reference images.')
+  }
   if (videos) checkCount(spec, 'images with video', images, spec.maxRefImagesWithVideo)
   checkCount(spec, 'reference videos', videos, spec.supportsRefVideo === false ? 0 : spec.maxRefVideos)
   checkCount(spec, 'reference audio files', audios, spec.supportsRefAudio === false ? 0 : spec.maxRefAudios)

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-23",
+  "updatedAt": "2026-12-24",
   "defaultImageModel": "nano-banana-3",
   "defaultVideoModel": "seedance-2-5-flash",
   "mediaViewBaseUrl": "https://brioi.com/tools/media-view/",
@@ -636,12 +636,14 @@
       "protocol": "video_v1_ref",
       "featured": true,
       "title": "Kling 4.5 Preview",
-      "summary": "快手可灵 4.5 原生有声视频（默认 480p 样片低成本试错，支持 1080p 及最长 45s）",
+      "summary": "快手可灵 4.5 原生有声视频（480p/1080p，最长 45s；Kling 组支持文生、0–2 图首尾帧与 1–10 图多图参考，1–6 图全画幅 / 7–10 图 16:9；Kling | Official 仅 0–2 图首尾帧并支持 480p 升清）",
       "aliases": [
         "可灵",
         "可灵4.5",
+        "可灵4.5多图",
         "kling",
-        "kling-4.5"
+        "kling-4.5",
+        "kling-4.5-multi"
       ],
       "resolutions": [
         "480p",
@@ -665,41 +667,12 @@
       "supportsRefAudio": false,
       "supportsFinalize": true,
       "maxPromptChars": 22000,
-      "maxRefImages": 2,
-      "maxRefVideos": 0,
-      "maxRefAudios": 0,
-      "maxRefFiles": 2,
-      "exclusiveFrames": true
-    },
-    {
-      "id": "kling-4.5-multi",
-      "kind": "video",
-      "protocol": "video_v1_ref",
-      "title": "Kling 4.5 Multi",
-      "summary": "可灵 4.5 多图融合，支持纯文生视频或 2–10 张参考图",
-      "aliases": [
-        "可灵4.5多图"
-      ],
-      "resolutions": [
-        "480p",
-        "1080p"
-      ],
-      "defaultResolution": "480p",
-      "minDuration": 3,
-      "maxDuration": 45,
-      "defaultDuration": 4,
-      "aspectRatios": [
-        "16:9"
-      ],
-      "defaultAspectRatio": "16:9",
-      "supportsFirstLastFrame": false,
-      "supportsRefVideo": false,
-      "supportsRefAudio": false,
-      "minRefImagesIfPresent": 2,
       "maxRefImages": 10,
       "maxRefVideos": 0,
       "maxRefAudios": 0,
-      "maxRefFiles": 10
+      "maxRefFiles": 10,
+      "exclusiveFrames": true,
+      "lastFrameRequiresFirst": true
     },
     {
       "id": "muse-video-2.0",
@@ -1710,5 +1683,5 @@
       "lastFrameRequiresFirst": true
     }
   ],
-  "revision": 6
+  "revision": 7
 }

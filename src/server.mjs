@@ -50,7 +50,7 @@ const referenceVideoSecondsSchema = z.number().positive().max(360).optional().de
 )
 
 export const SERVER_NAME = 'brioi-mcp'
-export const SERVER_VERSION = '1.0.7'
+export const SERVER_VERSION = '1.0.8'
 
 function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
   const header = Buffer.alloc(44)
