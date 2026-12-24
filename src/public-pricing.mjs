@@ -50,7 +50,29 @@ function videoTiers(row, ratio, fx) {
   }
 }
 
+function klingMultiRates(row, groupRatio, fx) {
+  const klingRatio = Number(groupRatio?.Kling)
+  if (!positive(klingRatio) || !Array.isArray(row?.billing_plugin_variants)) return null
+  const multiVar = row.billing_plugin_variants.find(v => v?.plugin_key === 'kling-y' && typeof v.billing_expr === 'string')
+  if (!multiVar) return null
+  const usd = {}
+  const cny = {}
+  for (const [, res, raw] of multiVar.billing_expr.matchAll(/tier\(\s*"([^"]+)"\s*,\s*u\(\s*"(?:output_)?seconds"\s*\)\s*\*\s*([\d.]+)\s*\)/g)) {
+    const rate = Number(raw)
+    if (!positive(rate)) continue
+    const key = res.toLowerCase()
+    const u = rate * klingRatio
+    usd[key] = money(u)
+    cny[key] = money(u * fx)
+  }
+  return Object.keys(usd).length ? { multiImagePerSecondUsd: usd, multiImagePerSecondCny: cny } : null
+}
+
 function needsPrice(spec, pricing) {
+  if (spec.id === 'kling-4.5-preview') {
+    const existing = pricing.models.find(m => m.id === 'kling-4.5-preview')
+    return Boolean(existing && !existing.multiImagePerSecondUsd)
+  }
   return (spec.protocol === 'video_volcengine' || spec.id === 'gemini-3.1-flash-image' || spec.id === 'gemini-3.0-pro-image') &&
     !pricing.models.some(m => m.id === spec.id)
 }
@@ -59,9 +81,15 @@ export function mergeGatewayPricing(pricing, gateway, catalog) {
   const fx = Number(pricing.usdExchangeRate)
   if (!positive(fx) || !Array.isArray(gateway?.data) || !gateway.group_ratio) return pricing
   const models = [...pricing.models]
+  for (let i = 0; i < models.length; i++) {
+    if (models[i]?.id !== 'kling-4.5-preview' || models[i].multiImagePerSecondUsd) continue
+    const row = gateway.data.find(m => m.model_name === 'kling-4.5-preview')
+    const multi = klingMultiRates(row, gateway.group_ratio, fx)
+    if (multi) models[i] = { ...models[i], ...multi }
+  }
   for (const spec of catalog.models) {
     const id = spec.id
-    if (!needsPrice(spec, pricing)) continue
+    if (id === 'kling-4.5-preview' || !needsPrice(spec, pricing)) continue
     const image = spec.kind === 'image'
     const row = gateway.data.find(m => m.model_name === id)
     if (row?.billing_mode !== 'tiered_expr' || !row.billing_expr || !row.enable_groups?.length) continue

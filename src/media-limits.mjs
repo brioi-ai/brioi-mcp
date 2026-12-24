@@ -80,8 +80,16 @@ export function checkVideoReferences(spec, params, types) {
   const audios = types.filter(t => t === 'audio').length
   const images = types.length - videos - audios + frames
   checkImageCount(spec, images)
-  if (spec.id === 'kling-4.5-preview' && !frames && images >= 7 && (params.aspect_ratio || spec.defaultAspectRatio || '16:9') !== '16:9') {
-    throw new Error('kling-4.5-preview requires aspect_ratio "16:9" for 7–10 reference images.')
+  if (spec.id === 'kling-4.5-preview' && !frames) {
+    if (Array.isArray(params.reference_files) && params.reference_files.length > 1) {
+      const urls = params.reference_files.map(r => String(typeof r === 'string' ? r : r?.url || '').trim()).filter(Boolean)
+      if (new Set(urls).size < urls.length) {
+        throw new Error('kling-4.5-preview does not accept duplicate reference_files URLs or paths.')
+      }
+    }
+    if (images >= 7 && (params.aspect_ratio || spec.defaultAspectRatio || '16:9') !== '16:9') {
+      throw new Error('kling-4.5-preview requires aspect_ratio "16:9" for 7–10 reference images.')
+    }
   }
   if (videos) checkCount(spec, 'images with video', images, spec.maxRefImagesWithVideo)
   checkCount(spec, 'reference videos', videos, spec.supportsRefVideo === false ? 0 : spec.maxRefVideos)

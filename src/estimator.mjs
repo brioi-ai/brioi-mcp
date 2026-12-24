@@ -66,18 +66,41 @@ export function quoteForRequest(pricing, model, spec, params) {
     resolution: params.resolution || spec?.defaultResolution,
     size: params.size || spec?.defaultSize,
   }
-  const estimate = estimateModelCost(model, effective, pricing?.usdExchangeRate)
+  const multiRates = model.id === 'kling-4.5-preview' && model.multiImagePerSecondUsd
+    ? { perSecondUsd: model.multiImagePerSecondUsd, perSecondCny: model.multiImagePerSecondCny }
+    : null
+  const hasExplicitMultiRef = Boolean(
+    multiRates
+    && !params.first_frame
+    && !params.last_frame
+    && ((Array.isArray(params.reference_files) && params.reference_files.length > 0)
+      || Number(params.reference_count) >= 3)
+  )
+  const estimate = estimateModelCost(
+    hasExplicitMultiRef ? { ...model, ...multiRates } : model,
+    effective,
+    pricing?.usdExchangeRate,
+  )
   if (model.pricingSource && estimate.estimatedUsd > 0) {
     estimate.pricingSource = model.pricingSource
     estimate.groupMultiplier = model.groupMultiplier
     estimate.note = 'Estimate uses the highest published group multiplier. Final cost depends on the actual group and usage.'
   }
-  if (model.id === 'kling-4.5-preview' && model.officialRates && model.group !== 'Kling | Official') {
+  if (hasExplicitMultiRef) {
+    estimate.mode = 'multi_image'
+    estimate.note = 'Multi-image reference rate (Kling group; Kling | Official does not support multi-image).'
+  } else if (model.id === 'kling-4.5-preview' && model.officialRates && model.group !== 'Kling | Official') {
     // Public quotes retain the starting rate. Check the budget against both
     // published groups when the tool cannot determine the caller's group.
     const official = estimateModelCost({ ...model, ...model.officialRates }, effective, pricing.usdExchangeRate)
     estimate.officialEstimate = { group: model.officialRates.group, usd: official.estimatedUsd, cny: official.estimatedCny }
-    estimate.note = 'Check your key group. Budget checks use the higher published quote.'
+    if (multiRates && Number(params.reference_count) >= 1 && Number(params.reference_count) <= 2) {
+      const multi = estimateModelCost({ ...model, ...multiRates }, effective, pricing.usdExchangeRate)
+      estimate.multiImageEstimate = { group: 'Kling', usd: multi.estimatedUsd, cny: multi.estimatedCny }
+      estimate.note = 'Keyframes/T2V quote shown (Official & Kling); if passing 1–2 multi-image reference_files in Kling group, see multiImageEstimate.'
+    } else {
+      estimate.note = 'Check your key group. Budget checks use the higher published quote.'
+    }
   }
   return estimate
 }
