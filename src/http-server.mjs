@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { isIP } from 'node:net'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { BalanceCache } from './balance-cache.mjs'
 import { fetchTokenUsage, getBaseUrl, sanitizeErrorText } from './brioi-client.mjs'
 import { OAuthStore } from './oauth.mjs'
 import { createBrioiMcpServer, SERVER_VERSION } from './server.mjs'
@@ -97,6 +99,32 @@ function parseBasicClientId(req) {
   }
 }
 
+function stripIpv4Mapped(raw) {
+  const s = String(raw || '').trim()
+  return s.toLowerCase().startsWith('::ffff:') ? s.slice(7) : s
+}
+
+function isLoopbackIp(ip) {
+  const s = stripIpv4Mapped(ip).toLowerCase()
+  return s === '::1' || s === '127.0.0.1' || s.startsWith('127.')
+}
+
+export function extractTrustedClientIp(req) {
+  const peer = stripIpv4Mapped(req?.socket?.remoteAddress || '')
+  if (isLoopbackIp(peer)) {
+    const rawHeader = req?.headers?.['x-real-ip']
+    const candidate = stripIpv4Mapped(Array.isArray(rawHeader) ? rawHeader[0] : String(rawHeader || '').split(',')[0])
+    if (candidate && isIP(candidate) !== 0 && !isLoopbackIp(candidate) && candidate !== '0.0.0.0' && candidate !== '::') {
+      return candidate
+    }
+    return ''
+  }
+  if (peer && isIP(peer) !== 0 && !isLoopbackIp(peer) && peer !== '0.0.0.0' && peer !== '::') {
+    return peer
+  }
+  return ''
+}
+
 export function createBrioiHttpApp({
   publicOrigin = process.env.MCP_PUBLIC_ORIGIN || 'https://mcp.brioi.com',
   consentUrl = process.env.MCP_CONSENT_URL || 'https://vip.brioi.com/oauth/mcp',
@@ -109,10 +137,12 @@ export function createBrioiHttpApp({
   verifyKeyOnline = true,
   syncWaitMs,
   syncTimeoutMs,
+  balanceCacheOptions,
 } = {}) {
   const cleanOrigin = publicOrigin.replace(/\/+$/, '')
   const store = new OAuthStore({ dbPath, secret: oauthSecret })
   const telemetry = new McpTelemetry(store.db)
+  const balanceCache = new BalanceCache(balanceCacheOptions)
   const syncJobs = new SyncJobManager(store.db, {
     onEvent: (ev) => telemetry.record({ ...ev, endpoint: '/mcp' }),
   })
@@ -120,6 +150,7 @@ export function createBrioiHttpApp({
   store.close = () => {
     telemetry.close()
     syncJobs.close()
+    balanceCache.clear()
     rawClose()
   }
   const cleanupTimer = setInterval(() => {
@@ -127,6 +158,7 @@ export function createBrioiHttpApp({
       store.cleanupExpired()
       syncJobs.cleanupExpired()
       telemetry.cleanupExpired()
+      balanceCache.cleanupExpired()
     } catch {}
   }, 15 * 60 * 1000)
   cleanupTimer.unref()
@@ -284,12 +316,15 @@ export function createBrioiHttpApp({
       }
     }
 
+    const clientIp = extractTrustedClientIp(req)
     const mcpServer = createBrioiMcpServer({
       signal: controller?.signal,
       mode,
       apiKey,
       baseUrl,
       fetchImpl,
+      clientIp,
+      balanceCache: mode === 'remote' ? balanceCache : null,
       syncJobs: mode === 'remote' ? syncJobs : null,
       syncWaitMs,
       syncTimeoutMs,
@@ -440,7 +475,7 @@ export function createBrioiHttpApp({
         }
         if (verifyKeyOnline) {
           try {
-            await fetchTokenUsage({ apiKey, baseUrl, fetchImpl })
+            await fetchTokenUsage({ apiKey, baseUrl, fetchImpl, clientIp: extractTrustedClientIp(req) })
           } catch (err) {
             return sendJson(res, 400, {
               error: 'key_verification_failed',
@@ -546,7 +581,7 @@ export function createBrioiHttpApp({
         }
         if (verifyKeyOnline) {
           try {
-            await fetchTokenUsage({ apiKey, baseUrl, fetchImpl })
+            await fetchTokenUsage({ apiKey, baseUrl, fetchImpl, clientIp: extractTrustedClientIp(req) })
           } catch (err) {
             return sendJson(res, 400, {
               error: 'key_verification_failed',
@@ -655,7 +690,7 @@ export function createBrioiHttpApp({
   server.requestTimeout = 360_000
   server.headersTimeout = 65_000
 
-  return { server, store, syncJobs, telemetry }
+  return { server, store, syncJobs, telemetry, balanceCache }
 }
 
 // Run standalone when invoked directly

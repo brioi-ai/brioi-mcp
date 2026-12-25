@@ -2,6 +2,7 @@ import { isAbsolute, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { BalanceCache } from './balance-cache.mjs'
 import { validateImageOptions } from './midjourney.mjs'
 import { checkImageCount, checkPrompt, videoReferenceRules } from './media-limits.mjs'
 import {
@@ -127,6 +128,8 @@ export function createBrioiMcpServer(options = {}) {
   const openMediaImpl = options.openMediaImpl || openSavedMedia
   const pollIntervalMs = options.pollIntervalMs ?? 2500
   const syncJobs = options.syncJobs || null
+  const clientIp = String(options.clientIp || '').trim()
+  const balanceCache = options.balanceCache === false ? null : (options.balanceCache || (isStdio ? new BalanceCache() : null))
   const syncTimeoutMs = options.syncTimeoutMs ?? getSyncImageTimeoutMs()
   const rawSyncWait = Number(options.syncWaitMs ?? process.env.MCP_SYNC_IMAGE_WAIT_MS)
   const syncWaitMs = Number.isFinite(rawSyncWait) && rawSyncWait >= 0 ? rawSyncWait : 40_000
@@ -184,7 +187,7 @@ export function createBrioiMcpServer(options = {}) {
         let enabledIds = null
         const key = getOptionalKey()
         if (key && !isPublicOnly) {
-          enabledIds = await fetchAvailableModelIds({ apiKey: key, baseUrl: resolveBaseUrl(), fetchImpl }).catch(() => null)
+          enabledIds = await fetchAvailableModelIds({ apiKey: key, baseUrl: resolveBaseUrl(), fetchImpl, clientIp }).catch(() => null)
         }
         const matched = searchPricingModels(pricingData, { query, category, vendor, limit }, mediaCatalog)
         const mediaById = new Map((mediaCatalog.models || []).map((m) => [m.id.toLowerCase(), m]))
@@ -450,13 +453,18 @@ export function createBrioiMcpServer(options = {}) {
     async () => {
       try {
         const apiKey = requireKey()
+        const baseUrl = resolveBaseUrl()
         const pricingData = await loadPricing({ fetchImpl }).catch(() => null)
-        const usage = await fetchTokenUsage({
+        const loadUsage = () => fetchTokenUsage({
           apiKey,
-          baseUrl: resolveBaseUrl(),
+          baseUrl,
           fetchImpl,
           exchangeRate: pricingData?.usdExchangeRate || 6.6667,
+          clientIp,
         })
+        const usage = balanceCache
+          ? await balanceCache.getOrFetch({ apiKey, baseUrl, fetcher: loadUsage })
+          : await loadUsage()
         const isZeroAccount = typeof usage.accountBalanceUsd === 'number' && usage.accountBalanceUsd <= 0.001
         const isZeroToken = !usage.unlimitedQuota && typeof usage.tokenRemainingUsd === 'number' && usage.tokenRemainingUsd <= 0.001
         if (isZeroAccount || isZeroToken) {

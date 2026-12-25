@@ -90,7 +90,32 @@ export function getBaseUrl() {
   return String(process.env.BRIOI_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
 }
 
-export function getGatewayHeaders(apiKey, extra = {}) {
+function normalizeForwardedClientIp(raw) {
+  let s = String(raw || '').trim()
+  if (!s) return ''
+  if (s.toLowerCase().startsWith('::ffff:')) s = s.slice(7)
+  if (isIP(s) === 0) return ''
+  const lower = s.toLowerCase()
+  if (lower === '::' || lower === '::1' || lower === '0.0.0.0' || lower.startsWith('127.')) return ''
+  return s
+}
+
+function parseRetryAfterSeconds(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return null
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    return Number.isFinite(n) && n > 0 ? Math.ceil(n) : null
+  }
+  const dateMs = Date.parse(s)
+  if (Number.isFinite(dateMs)) {
+    const diffSec = Math.ceil((dateMs - Date.now()) / 1000)
+    return diffSec > 0 ? diffSec : null
+  }
+  return null
+}
+
+export function getGatewayHeaders(apiKey, extra = {}, clientIp = '') {
   const headers = {
     Accept: 'application/json',
     ...extra,
@@ -99,6 +124,12 @@ export function getGatewayHeaders(apiKey, extra = {}) {
   // When talking over VPC intranet (e.g. http://172.27.143.230:3000), preserve Host: vip.brioi.com if configured.
   const hostHeader = String(process.env.BRIOI_GATEWAY_HOST || '').trim()
   if (hostHeader) headers.Host = hostHeader
+  // Preserve end-user client IP over trusted VPC hops so upstream per-IP rate limits never lump all MCP users together.
+  const forwardedIp = normalizeForwardedClientIp(clientIp)
+  if (forwardedIp) {
+    if (!headers['X-Forwarded-For'] && !headers['x-forwarded-for']) headers['X-Forwarded-For'] = forwardedIp
+    if (!headers['X-Real-IP'] && !headers['x-real-ip']) headers['X-Real-IP'] = forwardedIp
+  }
   return headers
 }
 
@@ -163,12 +194,17 @@ export function buildMediaViewUrl(rawUrl, mediaViewBaseUrl = 'https://brioi.com/
 
 async function parseJsonResponse(res, contextLabel) {
   const text = await res.text()
+  const retryAfter = res.status === 429 ? parseRetryAfterSeconds(res.headers?.get?.('retry-after')) : null
   let parsed = null
   try {
     parsed = text ? JSON.parse(text) : {}
   } catch {
     if (!res.ok) {
-      throw new Error(`${contextLabel} failed (HTTP ${res.status}): ${sanitizeErrorText(text)}`)
+      const suffix = retryAfter ? ` Retry after ${retryAfter}s.` : ''
+      const err = new Error(`${contextLabel} failed (HTTP ${res.status}): ${sanitizeErrorText(text)}${suffix}`)
+      err.status = res.status
+      if (retryAfter) err.retryAfterSeconds = retryAfter
+      throw err
     }
     throw new Error(`${contextLabel} returned non-JSON response (HTTP ${res.status})`)
   }
@@ -186,6 +222,14 @@ async function parseJsonResponse(res, contextLabel) {
       err.status = res.status
       throw err
     }
+    if (res.status === 429) {
+      const detail = sanitizeErrorText(msg).trim()
+      const suffix = retryAfter ? ` Retry after ${retryAfter}s.` : ''
+      const err = new Error(`${contextLabel} rate-limited (HTTP 429)${detail ? `: ${detail}` : '.'}${suffix}`)
+      err.status = 429
+      if (retryAfter) err.retryAfterSeconds = retryAfter
+      throw err
+    }
     const err = new Error(`${contextLabel} failed (HTTP ${res.status}): ${sanitizeErrorText(msg)}`)
     err.status = res.status
     throw err
@@ -197,11 +241,12 @@ export async function fetchAvailableModelIds({
   apiKey,
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
+  clientIp = '',
   signal,
 }) {
   const res = await fetchImpl(`${baseUrl}/v1/models`, {
     method: 'GET',
-    headers: getGatewayHeaders(apiKey),
+    headers: getGatewayHeaders(apiKey, {}, clientIp),
     signal: requestSignal(signal, 15_000),
   })
   const json = await parseJsonResponse(res, 'List available models')
@@ -219,11 +264,12 @@ export async function fetchTokenUsage({
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
   exchangeRate = 6.6667,
+  clientIp = '',
   signal,
 }) {
   const res = await fetchImpl(`${baseUrl}/api/usage/token/`, {
     method: 'GET',
-    headers: getGatewayHeaders(apiKey),
+    headers: getGatewayHeaders(apiKey, {}, clientIp),
     signal: requestSignal(signal, 12_000),
   })
   const json = await parseJsonResponse(res, 'Check token usage and balance')
