@@ -4,9 +4,26 @@ import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 const TX_TTL_SEC = 10 * 60 // 10 minutes to complete browser consent
+const SKILL_DEVICE_TTL_SEC = 15 * 60 // 15 minutes to approve Skill Device Auth
 const AUTH_CODE_TTL_SEC = 2 * 60 // 2 minutes single-use authorization code
 const ACCESS_TOKEN_TTL_SEC = 12 * 60 * 60 // 12 hours access token
 const REFRESH_TOKEN_TTL_SEC = 90 * 24 * 60 * 60 // 90 days refresh token
+const USER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' // 32 unambiguous chars (no 0/O/1/I)
+
+export function normalizeUserCode(raw) {
+  const clean = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+  if (clean.length !== 8) return ''
+  return `${clean.slice(0, 4)}-${clean.slice(4)}`
+}
+
+function generateUserCode() {
+  const bytes = randomBytes(8)
+  let out = ''
+  for (let i = 0; i < 8; i += 1) {
+    out += USER_CODE_ALPHABET[bytes[i] & 31]
+  }
+  return `${out.slice(0, 4)}-${out.slice(4)}`
+}
 
 function nowSec() {
   return Math.floor(Date.now() / 1000)
@@ -139,6 +156,21 @@ export class OAuthStore {
         revoked INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_oauth_tokens_refresh ON oauth_tokens(refresh_hash);
+      CREATE TABLE IF NOT EXISTS skill_device_tx (
+        device_hash TEXT PRIMARY KEY,
+        user_code TEXT UNIQUE NOT NULL,
+        client_name TEXT NOT NULL,
+        target TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        encrypted_api_key TEXT,
+        token_name TEXT,
+        username TEXT,
+        token_group TEXT,
+        token_expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_skill_device_code ON skill_device_tx(user_code);
     `)
   }
 
@@ -150,6 +182,7 @@ export class OAuthStore {
     const t = nowSec()
     this.db.prepare('DELETE FROM oauth_tx WHERE expires_at < ?').run(t - 60)
     this.db.prepare('DELETE FROM oauth_codes WHERE expires_at < ?').run(t - 60)
+    this.db.prepare('DELETE FROM skill_device_tx WHERE expires_at < ?').run(t - 60)
     this.db.prepare('DELETE FROM oauth_tokens WHERE refresh_expires_at < ? OR revoked = 1').run(t - 86400)
     // Prune unused DCR clients older than 30 days
     this.db.prepare(`
@@ -425,5 +458,161 @@ export class OAuthStore {
   revokeToken(token) {
     const hash = sha256Hex(String(token || '').trim())
     this.db.prepare('UPDATE oauth_tokens SET revoked = 1 WHERE access_hash = ? OR refresh_hash = ?').run(hash, hash)
+  }
+
+  // ---- Brioi Agent Skill Device Authorization (RFC 8628 style, burn-after-read) ----
+
+  createSkillDeviceTx({ client_name = 'Brioi Agent Skill', target = 'workbuddy' } = {}) {
+    this.cleanupExpired()
+    const cleanName = String(client_name || 'Brioi Agent Skill').trim().slice(0, 64) || 'Brioi Agent Skill'
+    const cleanTarget = ['workbuddy', 'qoder', 'qoder-cn', 'codex', 'claude-code'].includes(String(target || '').trim().toLowerCase())
+      ? String(target).trim().toLowerCase()
+      : 'workbuddy'
+    const deviceCode = randomToken('brioi_dev_', 32)
+    const deviceHash = sha256Hex(deviceCode)
+    const now = nowSec()
+    const expiresAt = now + SKILL_DEVICE_TTL_SEC
+
+    let userCode = ''
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const candidate = generateUserCode()
+      try {
+        this.db.prepare(`
+          INSERT INTO skill_device_tx (device_hash, user_code, client_name, target, status, created_at, expires_at)
+          VALUES (?, ?, ?, ?, 'pending', ?, ?)
+        `).run(deviceHash, candidate, cleanName, cleanTarget, now, expiresAt)
+        userCode = candidate
+        break
+      } catch (err) {
+        if (!String(err?.message || '').includes('UNIQUE')) throw err
+      }
+    }
+    if (!userCode) {
+      throw Object.assign(new Error('Could not allocate device authorization code'), { code: 'server_error', status: 500 })
+    }
+    return {
+      device_code: deviceCode,
+      user_code: userCode,
+      client_name: cleanName,
+      target: cleanTarget,
+      expires_in: SKILL_DEVICE_TTL_SEC,
+      expires_at: expiresAt,
+      interval: 2,
+    }
+  }
+
+  getSkillDeviceByCode(rawCode) {
+    const userCode = normalizeUserCode(rawCode)
+    if (!userCode) return null
+    const row = this.db.prepare('SELECT * FROM skill_device_tx WHERE user_code = ?').get(userCode)
+    if (!row || row.expires_at < nowSec()) return null
+    return {
+      user_code: row.user_code,
+      client_name: row.client_name,
+      target: row.target,
+      status: row.status,
+      expires_at: row.expires_at,
+    }
+  }
+
+  completeSkillDeviceTx({ user_code, api_key, token_name = '', username = '', token_group = 'auto', token_expires_at = null }) {
+    const code = normalizeUserCode(user_code)
+    if (!code) {
+      throw Object.assign(new Error('Invalid device authorization code'), { code: 'invalid_request', status: 400 })
+    }
+    const cleanKey = String(api_key || '').trim()
+    if (!cleanKey.startsWith('sk-') || cleanKey.length < 16) {
+      throw Object.assign(new Error('Invalid Brioi API key format'), { code: 'invalid_request', status: 400 })
+    }
+    const now = nowSec()
+    const row = this.db.prepare('SELECT * FROM skill_device_tx WHERE user_code = ?').get(code)
+    if (!row || row.expires_at < now) {
+      throw Object.assign(new Error('Device authorization code expired or not found.'), { code: 'expired_token', status: 400 })
+    }
+    if (row.status !== 'pending') {
+      throw Object.assign(new Error('Device authorization code has already been used.'), { code: 'invalid_grant', status: 400 })
+    }
+
+    const encrypted = encryptSecret(cleanKey, this.secret)
+    const upd = this.db.prepare(`
+      UPDATE skill_device_tx
+      SET status = 'approved',
+          encrypted_api_key = ?,
+          token_name = ?,
+          username = ?,
+          token_group = ?,
+          token_expires_at = ?
+      WHERE user_code = ? AND status = 'pending' AND expires_at >= ?
+    `).run(
+      encrypted,
+      String(token_name || '').slice(0, 80),
+      String(username || '').slice(0, 80),
+      String(token_group || 'auto').slice(0, 48),
+      token_expires_at ? Number(token_expires_at) : null,
+      code,
+      now,
+    )
+    if (upd.changes !== 1) {
+      throw Object.assign(new Error('Device authorization code was already completed.'), { code: 'invalid_grant', status: 400 })
+    }
+    return { ok: true, user_code: code, status: 'approved' }
+  }
+
+  denySkillDeviceTx(rawCode) {
+    const code = normalizeUserCode(rawCode)
+    if (!code) {
+      throw Object.assign(new Error('Invalid device authorization code'), { code: 'invalid_request', status: 400 })
+    }
+    const now = nowSec()
+    const row = this.db.prepare('SELECT * FROM skill_device_tx WHERE user_code = ?').get(code)
+    if (!row || row.expires_at < now) {
+      throw Object.assign(new Error('Device authorization code expired or not found.'), { code: 'expired_token', status: 400 })
+    }
+    if (row.status !== 'pending') {
+      throw Object.assign(new Error('Device authorization code has already been resolved.'), { code: 'invalid_grant', status: 400 })
+    }
+    this.db.prepare("UPDATE skill_device_tx SET status = 'denied', encrypted_api_key = NULL WHERE user_code = ? AND status = 'pending'").run(code)
+    return { ok: true, user_code: code, status: 'denied' }
+  }
+
+  pollSkillDeviceTx(deviceCode) {
+    const raw = String(deviceCode || '').trim()
+    if (!raw || !raw.startsWith('brioi_dev_')) {
+      return { status: 'expired' }
+    }
+    const deviceHash = sha256Hex(raw)
+    const now = nowSec()
+    const row = this.db.prepare('SELECT * FROM skill_device_tx WHERE device_hash = ?').get(deviceHash)
+    if (!row || row.expires_at < now) {
+      return { status: 'expired' }
+    }
+    if (row.status === 'pending') {
+      return { status: 'pending', interval: 2, expires_at: row.expires_at }
+    }
+    if (row.status === 'denied') {
+      return { status: 'denied' }
+    }
+    if (row.status === 'claimed') {
+      return { status: 'claimed' }
+    }
+    if (row.status === 'approved' && row.encrypted_api_key) {
+      // Atomic burn-after-read: wipe encrypted key immediately so it can only ever be delivered once.
+      const claim = this.db.prepare(
+        "UPDATE skill_device_tx SET status = 'claimed', encrypted_api_key = NULL WHERE device_hash = ? AND status = 'approved'",
+      ).run(deviceHash)
+      if (claim.changes !== 1) {
+        return { status: 'claimed' }
+      }
+      const apiKey = decryptSecret(row.encrypted_api_key, this.secret)
+      return {
+        status: 'approved',
+        api_key: apiKey,
+        token_name: row.token_name || '',
+        username: row.username || '',
+        token_group: row.token_group || 'auto',
+        token_expires_at: row.token_expires_at || null,
+      }
+    }
+    return { status: 'expired' }
   }
 }

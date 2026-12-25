@@ -100,6 +100,7 @@ function parseBasicClientId(req) {
 export function createBrioiHttpApp({
   publicOrigin = process.env.MCP_PUBLIC_ORIGIN || 'https://mcp.brioi.com',
   consentUrl = process.env.MCP_CONSENT_URL || 'https://vip.brioi.com/oauth/mcp',
+  skillConsentUrl = process.env.SKILL_CONSENT_URL || 'https://vip.brioi.com/oauth/skill',
   consentOrigin = new URL(process.env.MCP_CONSENT_URL || 'https://vip.brioi.com/oauth/mcp').origin,
   dbPath = process.env.MCP_DB_PATH || ':memory:',
   oauthSecret = process.env.MCP_OAUTH_SECRET || 'dev-local-secret-change-in-prod-32bytes',
@@ -314,7 +315,13 @@ export function createBrioiHttpApp({
     try {
       // CORS preflight
       if (req.method === 'OPTIONS') {
-        const isConsentApi = path.startsWith('/oauth/tx/') || path === '/oauth/complete' || path === '/oauth/deny'
+        const isConsentApi =
+          path.startsWith('/oauth/tx/') ||
+          path === '/oauth/complete' ||
+          path === '/oauth/deny' ||
+          path.startsWith('/skill/device/info/') ||
+          path === '/skill/device/complete' ||
+          path === '/skill/device/deny'
         res.writeHead(204, getCorsHeaders(req, { restrictToConsentOrigin: isConsentApi, consentOrigin }))
         return res.end()
       }
@@ -462,6 +469,112 @@ export function createBrioiHttpApp({
         const body = await readBody(req)
         const denied = store.denyTx(body.tx)
         telemetry.record({ eventType: 'oauth_deny', endpoint: '/oauth/deny', status: 'denied', clientUa: req.headers['user-agent'] })
+        return sendJson(res, 200, denied, cors)
+      }
+
+      // ---- Brioi Agent Skill Device Auth Endpoints (/skill/device/*) ----
+
+      if (path === '/skill/device/start' && req.method === 'POST') {
+        const body = await readBody(req)
+        const created = store.createSkillDeviceTx({
+          client_name: body.clientName || body.client_name || 'Brioi Agent Skill',
+          target: body.target || 'workbuddy',
+        })
+        const verifyUrl = new URL(skillConsentUrl)
+        verifyUrl.searchParams.set('code', created.user_code)
+        const aff = String(body.aff || '').trim()
+        if (/^[a-zA-Z0-9_-]{1,32}$/.test(aff)) {
+          verifyUrl.searchParams.set('aff', aff)
+        }
+        telemetry.record({ eventType: 'skill_device_start', endpoint: '/skill/device/start', clientUa: req.headers['user-agent'] })
+        return sendJson(res, 200, {
+          deviceCode: created.device_code,
+          userCode: created.user_code,
+          verificationUrl: verifyUrl.toString(),
+          clientName: created.client_name,
+          target: created.target,
+          expiresIn: created.expires_in,
+          expiresAt: new Date(created.expires_at * 1000).toISOString(),
+          interval: created.interval,
+        })
+      }
+
+      if (path === '/skill/device/poll' && req.method === 'POST') {
+        const body = await readBody(req)
+        const polled = store.pollSkillDeviceTx(body.deviceCode || body.device_code || '')
+        return sendJson(res, 200, {
+          status: polled.status,
+          ...(polled.interval ? { interval: polled.interval } : {}),
+          ...(polled.expires_at ? { expiresAt: new Date(polled.expires_at * 1000).toISOString() } : {}),
+          ...(polled.status === 'approved'
+            ? {
+                apiKeyFull: polled.api_key,
+                tokenName: polled.token_name,
+                username: polled.username,
+                group: polled.token_group,
+                tokenExpiresAt: polled.token_expires_at,
+              }
+            : {}),
+        })
+      }
+
+      if (path.startsWith('/skill/device/info/') && req.method === 'GET') {
+        const cors = getCorsHeaders(req, { restrictToConsentOrigin: true, consentOrigin })
+        let rawCode = ''
+        try {
+          rawCode = decodeURIComponent(path.slice('/skill/device/info/'.length))
+        } catch {
+          return sendJson(res, 400, { error: 'invalid_code', error_description: 'Malformed device authorization code.' }, cors)
+        }
+        const summary = store.getSkillDeviceByCode(rawCode)
+        if (!summary) {
+          return sendJson(res, 404, { error: 'invalid_code', error_description: 'Device authorization code expired or not found.' }, cors)
+        }
+        return sendJson(res, 200, summary, cors)
+      }
+
+      if (path === '/skill/device/complete' && req.method === 'POST') {
+        const cors = getCorsHeaders(req, { restrictToConsentOrigin: true, consentOrigin })
+        const origin = String(req.headers.origin || '')
+        if (origin !== consentOrigin) {
+          return sendJson(res, 403, { error: 'forbidden_origin' }, cors)
+        }
+        const body = await readBody(req)
+        const apiKey = String(body.api_key || '').trim()
+        if (!apiKey.startsWith('sk-')) {
+          return sendJson(res, 400, { error: 'invalid_key', error_description: 'Valid Brioi sk- token required.' }, cors)
+        }
+        if (verifyKeyOnline) {
+          try {
+            await fetchTokenUsage({ apiKey, baseUrl, fetchImpl })
+          } catch (err) {
+            return sendJson(res, 400, {
+              error: 'key_verification_failed',
+              error_description: sanitizeErrorText(err?.message || 'Could not verify Brioi token'),
+            }, cors)
+          }
+        }
+        const completed = store.completeSkillDeviceTx({
+          user_code: body.code || body.user_code || '',
+          api_key: apiKey,
+          token_name: body.token_name || '',
+          username: body.username || '',
+          token_group: body.group || 'auto',
+          token_expires_at: body.expires_at ? Number(body.expires_at) : null,
+        })
+        telemetry.record({ eventType: 'skill_device_complete', endpoint: '/skill/device/complete', apiKey, clientUa: req.headers['user-agent'] })
+        return sendJson(res, 200, completed, cors)
+      }
+
+      if (path === '/skill/device/deny' && req.method === 'POST') {
+        const cors = getCorsHeaders(req, { restrictToConsentOrigin: true, consentOrigin })
+        const origin = String(req.headers.origin || '')
+        if (origin !== consentOrigin) {
+          return sendJson(res, 403, { error: 'forbidden_origin' }, cors)
+        }
+        const body = await readBody(req)
+        const denied = store.denySkillDeviceTx(body.code || body.user_code || '')
+        telemetry.record({ eventType: 'skill_device_deny', endpoint: '/skill/device/deny', status: 'denied', clientUa: req.headers['user-agent'] })
         return sendJson(res, 200, denied, cors)
       }
 
