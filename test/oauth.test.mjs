@@ -123,3 +123,114 @@ test('full OAuth 2.1 DCR -> authorize -> complete -> PKCE token -> refresh -> re
     store.close()
   }
 })
+
+test('Skill Device Auth: start -> lookup -> complete -> atomic burn-after-read poll + deny', async () => {
+  const { createBrioiHttpApp } = await import('../src/http-server.mjs')
+  const app = createBrioiHttpApp({
+    publicOrigin: 'http://127.0.0.1:0',
+    consentUrl: 'https://vip.brioi.com/oauth/mcp',
+    skillConsentUrl: 'https://vip.brioi.com/oauth/skill',
+    verifyKeyOnline: false,
+  })
+  const server = app.server
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${server.address().port}`
+  try {
+    // 1. Start device auth with aff code
+    const startRes = await fetch(`${base}/skill/device/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientName: 'WorkBuddy Skill', target: 'workbuddy', aff: 'dy01' }),
+    })
+    assert.equal(startRes.status, 200)
+    const started = await startRes.json()
+    assert.ok(started.deviceCode.startsWith('brioi_dev_'))
+    assert.match(started.userCode, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/)
+    assert.equal(started.verificationUrl, `https://vip.brioi.com/oauth/skill?code=${started.userCode}&aff=dy01`)
+
+    // 2. Poll before approval -> pending
+    const p1 = await (await fetch(`${base}/skill/device/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceCode: started.deviceCode }),
+    })).json()
+    assert.equal(p1.status, 'pending')
+
+    // 3. Info lookup works with normalized code
+    const infoRes = await fetch(`${base}/skill/device/info/${started.userCode.toLowerCase().replace('-', '')}`, {
+      headers: { Origin: 'https://vip.brioi.com' },
+    })
+    assert.equal(infoRes.status, 200)
+    const info = await infoRes.json()
+    assert.equal(info.client_name, 'WorkBuddy Skill')
+    assert.equal(info.status, 'pending')
+
+    // 3b. Malformed percent-encoding returns 400 (never 500)
+    const badInfo = await fetch(`${base}/skill/device/info/%ZZ`, {
+      headers: { Origin: 'https://vip.brioi.com' },
+    })
+    assert.equal(badInfo.status, 400)
+
+    // 4. Wrong origin rejected with 403
+    const badOrigin = await fetch(`${base}/skill/device/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example.com' },
+      body: JSON.stringify({ code: started.userCode, api_key: 'sk-brioi-skill-secret-123456' }),
+    })
+    assert.equal(badOrigin.status, 403)
+
+    // 5. Consent origin completes authorization
+    const okComp = await fetch(`${base}/skill/device/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://vip.brioi.com' },
+      body: JSON.stringify({
+        code: started.userCode,
+        api_key: 'sk-brioi-skill-secret-123456',
+        token_name: 'Skill · WorkBuddy · abc',
+        username: 'demo',
+        group: 'auto',
+      }),
+    })
+    assert.equal(okComp.status, 200)
+
+    // 6. First poll returns key; second poll returns claimed with NO key (burn-after-read)
+    const p2 = await (await fetch(`${base}/skill/device/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceCode: started.deviceCode }),
+    })).json()
+    assert.equal(p2.status, 'approved')
+    assert.equal(p2.apiKeyFull, 'sk-brioi-skill-secret-123456')
+    assert.equal(p2.group, 'auto')
+
+    const p3 = await (await fetch(`${base}/skill/device/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceCode: started.deviceCode }),
+    })).json()
+    assert.equal(p3.status, 'claimed')
+    assert.equal(p3.apiKeyFull, undefined)
+
+    // 7. Deny flow marks denied
+    const s2 = await (await fetch(`${base}/skill/device/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientName: 'Codex Skill', target: 'codex' }),
+    })).json()
+    const dRes = await fetch(`${base}/skill/device/deny`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://vip.brioi.com' },
+      body: JSON.stringify({ code: s2.userCode }),
+    })
+    assert.equal(dRes.status, 200)
+    const pDenied = await (await fetch(`${base}/skill/device/poll`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceCode: s2.deviceCode }),
+    })).json()
+    assert.equal(pDenied.status, 'denied')
+  } finally {
+    await new Promise((r) => server.close(r))
+    app.store.close()
+  }
+})
