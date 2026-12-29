@@ -161,6 +161,7 @@ export class OAuthStore {
         user_code TEXT UNIQUE NOT NULL,
         client_name TEXT NOT NULL,
         target TEXT NOT NULL,
+        aff TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'pending',
         encrypted_api_key TEXT,
         token_name TEXT,
@@ -172,6 +173,10 @@ export class OAuthStore {
       );
       CREATE INDEX IF NOT EXISTS idx_skill_device_code ON skill_device_tx(user_code);
     `)
+    const skillCols = this.db.prepare('PRAGMA table_info(skill_device_tx)').all()
+    if (!skillCols.some((c) => c.name === 'aff')) {
+      this.db.exec("ALTER TABLE skill_device_tx ADD COLUMN aff TEXT NOT NULL DEFAULT ''")
+    }
   }
 
   close() {
@@ -462,12 +467,14 @@ export class OAuthStore {
 
   // ---- Brioi Agent Skill Device Authorization (RFC 8628 style, burn-after-read) ----
 
-  createSkillDeviceTx({ client_name = 'Brioi Agent Skill', target = 'workbuddy' } = {}) {
+  createSkillDeviceTx({ client_name = 'Brioi Agent Skill', target = 'workbuddy', aff = '' } = {}) {
     this.cleanupExpired()
     const cleanName = String(client_name || 'Brioi Agent Skill').trim().slice(0, 64) || 'Brioi Agent Skill'
     const cleanTarget = ['workbuddy', 'qoder', 'qoder-cn', 'codex', 'claude-code'].includes(String(target || '').trim().toLowerCase())
       ? String(target).trim().toLowerCase()
       : 'workbuddy'
+    const rawAff = String(aff || '').trim()
+    const cleanAff = /^[a-zA-Z0-9_-]{1,32}$/.test(rawAff) ? rawAff : ''
     const deviceCode = randomToken('brioi_dev_', 32)
     const deviceHash = sha256Hex(deviceCode)
     const now = nowSec()
@@ -478,9 +485,9 @@ export class OAuthStore {
       const candidate = generateUserCode()
       try {
         this.db.prepare(`
-          INSERT INTO skill_device_tx (device_hash, user_code, client_name, target, status, created_at, expires_at)
-          VALUES (?, ?, ?, ?, 'pending', ?, ?)
-        `).run(deviceHash, candidate, cleanName, cleanTarget, now, expiresAt)
+          INSERT INTO skill_device_tx (device_hash, user_code, client_name, target, aff, status, created_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+        `).run(deviceHash, candidate, cleanName, cleanTarget, cleanAff, now, expiresAt)
         userCode = candidate
         break
       } catch (err) {
@@ -495,6 +502,7 @@ export class OAuthStore {
       user_code: userCode,
       client_name: cleanName,
       target: cleanTarget,
+      aff: cleanAff,
       expires_in: SKILL_DEVICE_TTL_SEC,
       expires_at: expiresAt,
       interval: 2,
@@ -510,6 +518,7 @@ export class OAuthStore {
       user_code: row.user_code,
       client_name: row.client_name,
       target: row.target,
+      ...(row.aff ? { aff: row.aff } : {}),
       status: row.status,
       expires_at: row.expires_at,
     }
