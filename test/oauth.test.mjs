@@ -232,8 +232,74 @@ test('Skill Device Auth: start -> lookup -> complete -> atomic burn-after-read p
       body: JSON.stringify({ deviceCode: s2.deviceCode }),
     })).json()
     assert.equal(pDenied.status, 'denied')
+
+    // 8. Affiliate code is persisted server-side and returned by /skill/device/info/:code
+    //    so Windows browser URL truncation (?code=... without &aff=...) still recovers attribution.
+    const sAff = await (await fetch(`${base}/skill/device/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientName: 'WorkBuddy Skill', target: 'workbuddy', aff: 'ggg' }),
+    })).json()
+    assert.ok(sAff.verificationUrl.endsWith(`code=${sAff.userCode}&aff=ggg`))
+    const infoAff = await (await fetch(`${base}/skill/device/info/${sAff.userCode}`, {
+      headers: { Origin: 'https://vip.brioi.com' },
+    })).json()
+    assert.equal(infoAff.aff, 'ggg')
+
+    // 9. Invalid aff is rejected and omitted from both verificationUrl and info response
+    const sBadAff = await (await fetch(`${base}/skill/device/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientName: 'WorkBuddy Skill', target: 'workbuddy', aff: 'bad code&x=1' }),
+    })).json()
+    assert.ok(!sBadAff.verificationUrl.includes('aff='))
+    const infoBadAff = await (await fetch(`${base}/skill/device/info/${sBadAff.userCode}`, {
+      headers: { Origin: 'https://vip.brioi.com' },
+    })).json()
+    assert.equal(infoBadAff.aff, undefined)
   } finally {
     await new Promise((r) => server.close(r))
     app.store.close()
+  }
+})
+
+test('OAuthStore migrates legacy skill_device_tx table missing aff column', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'brioi-mcp-mig-'))
+  const dbPath = join(dir, 'oauth.db')
+  try {
+    const legacyDb = new DatabaseSync(dbPath)
+    legacyDb.exec(`
+      CREATE TABLE skill_device_tx (
+        device_hash TEXT PRIMARY KEY,
+        user_code TEXT UNIQUE NOT NULL,
+        client_name TEXT NOT NULL,
+        target TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        encrypted_api_key TEXT,
+        token_name TEXT,
+        username TEXT,
+        token_group TEXT,
+        token_expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+    `)
+    legacyDb.close()
+
+    const migrated = new OAuthStore({ dbPath, secret: 'migration-test-secret-key-32bytes!' })
+    try {
+      const tx = migrated.createSkillDeviceTx({ client_name: 'WorkBuddy Skill', target: 'workbuddy', aff: 'ggg' })
+      assert.equal(tx.aff, 'ggg')
+      const info = migrated.getSkillDeviceByCode(tx.user_code)
+      assert.equal(info.aff, 'ggg')
+    } finally {
+      migrated.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

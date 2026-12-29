@@ -514,12 +514,12 @@ export function createBrioiHttpApp({
         const created = store.createSkillDeviceTx({
           client_name: body.clientName || body.client_name || 'Brioi Agent Skill',
           target: body.target || 'workbuddy',
+          aff: body.aff || '',
         })
         const verifyUrl = new URL(skillConsentUrl)
         verifyUrl.searchParams.set('code', created.user_code)
-        const aff = String(body.aff || '').trim()
-        if (/^[a-zA-Z0-9_-]{1,32}$/.test(aff)) {
-          verifyUrl.searchParams.set('aff', aff)
+        if (created.aff) {
+          verifyUrl.searchParams.set('aff', created.aff)
         }
         telemetry.record({ eventType: 'skill_device_start', endpoint: '/skill/device/start', clientUa: req.headers['user-agent'] })
         return sendJson(res, 200, {
