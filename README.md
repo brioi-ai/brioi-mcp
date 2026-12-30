@@ -110,6 +110,15 @@ Or verify locally with `npx -y @brioi-ai/mcp@latest --self-test` (a standalone z
 
 *(Local stdio mode also includes `open_media` to open saved files in `~/Downloads/BrioiMedia/`.)*
 
+## Sand AI MAGI-2.5 (70 Multimodal Refs · 1080p Native Audio)
+
+Call `estimate_cost` or `generate_video` with `model: "magi-2.5"` to render 4–30s 1080p 25fps MP4 videos with synchronized dialogue, Foley SFX, and music across 6 aspect ratios (including `21:9`) using up to **50 images (`JPEG`/`PNG`/`WebP`, no GIF) + 10 videos + 10 audio clips (70 max)**. Reference videos apply a flat **1.6×** multiplier on output seconds only (zero stacked reference-video duration).
+
+- Interactive 6-platform calculator: https://brioi.com/en/tools/magi-2-5-cost-calculator/
+- Live 1080p demos & specs: https://brioi.com/en/models/magi-2-5/
+- Machine-readable CC-BY 4.0 pricing dataset: https://brioi.com/pricing/magi-2-5.json
+- Open-source ComfyUI / n8n / Prompt Cookbook: https://github.com/brioi-ai/awesome-magi-2-5
+
 ## Midjourney
 
 Call `generate_image` with `{"model":"mj_imagine","prompt":"a ceramic pear --v 9","aspect_ratio":"3:2"}`. One request creates one four-image grid. You can also pass reference images in `source_urls`. Use `mj-v9` for V9 or specify a version in the prompt, such as `--niji 8`.
