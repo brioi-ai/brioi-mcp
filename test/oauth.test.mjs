@@ -147,9 +147,9 @@ test('Skill Device Auth: start -> lookup -> complete -> atomic burn-after-read p
     assert.ok(started.deviceCode.startsWith('brioi_dev_'))
     assert.match(started.userCode, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/)
     assert.equal(started.verificationUrl, `https://vip.brioi.com/oauth/skill?code=${started.userCode}&aff=dy01`)
-    assert.equal(started.expiresIn, 3600)
+    assert.equal(started.expiresIn, 86400)
     const ttlDeltaMs = Date.parse(started.expiresAt) - Date.now()
-    assert.ok(ttlDeltaMs > 3500_000 && ttlDeltaMs <= 3605_000, `expected ~1h TTL, got ${ttlDeltaMs}ms`)
+    assert.ok(ttlDeltaMs > 86300_000 && ttlDeltaMs <= 86405_000, `expected ~24h TTL, got ${ttlDeltaMs}ms`)
 
     // 2. Poll before approval -> pending
     const p1 = await (await fetch(`${base}/skill/device/poll`, {
