@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 const TX_TTL_SEC = 10 * 60 // 10 minutes to complete browser consent
-const SKILL_DEVICE_TTL_SEC = 60 * 60 // 60 minutes (1 hour) to approve Skill Device Auth
+const SKILL_DEVICE_TTL_SEC = 24 * 60 * 60 // 24 hours to approve Skill Device Auth
 const AUTH_CODE_TTL_SEC = 2 * 60 // 2 minutes single-use authorization code
 const ACCESS_TOKEN_TTL_SEC = 12 * 60 * 60 // 12 hours access token
 const REFRESH_TOKEN_TTL_SEC = 90 * 24 * 60 * 60 // 90 days refresh token
