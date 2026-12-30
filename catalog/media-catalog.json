@@ -1273,6 +1273,41 @@
       "promptOptionalWithMedia": true
     },
     {
+      "id": "magi-2.5",
+      "kind": "video",
+      "protocol": "video_v1_ref",
+      "featured": true,
+      "title": "MAGI-2.5",
+      "summary": "Sand AI MAGI-2.5 1080p 原生有声视频旗舰，支持纯文生及最多 70 项多模态参考（50 图 / 10 视频 / 10 音频），参考视频固定 1.6× 不叠入参时长",
+      "aliases": [
+        "magi2.5",
+        "magi-2-5",
+        "magi 2.5"
+      ],
+      "resolutions": [
+        "1080p"
+      ],
+      "defaultResolution": "1080p",
+      "aspectRatios": [
+        "16:9",
+        "9:16",
+        "1:1",
+        "4:3",
+        "3:4",
+        "21:9"
+      ],
+      "defaultAspectRatio": "16:9",
+      "minDuration": 4,
+      "maxDuration": 30,
+      "defaultDuration": 5,
+      "maxPromptChars": 15000,
+      "maxRefImages": 50,
+      "maxRefVideos": 10,
+      "maxRefAudios": 10,
+      "maxRefFiles": 70,
+      "supportsFirstLastFrame": false
+    },
+    {
       "id": "magi-2",
       "kind": "video",
       "protocol": "video_v1_ref",
