@@ -12,6 +12,7 @@ import {
   fetchAvailableModelIds,
   fetchTokenUsage,
   videoParams,
+  getAsyncSubmitTimeoutMs,
   getBaseUrl,
   getSyncImageTimeoutMs,
   loadLocalApiKey,
@@ -131,9 +132,66 @@ export function createBrioiMcpServer(options = {}) {
   const clientIp = String(options.clientIp || '').trim()
   const balanceCache = options.balanceCache === false ? null : (options.balanceCache || (isStdio ? new BalanceCache() : null))
   const syncTimeoutMs = options.syncTimeoutMs ?? getSyncImageTimeoutMs()
+  const submitTimeoutMs = options.submitTimeoutMs ?? getAsyncSubmitTimeoutMs()
   const rawSyncWait = Number(options.syncWaitMs ?? process.env.MCP_SYNC_IMAGE_WAIT_MS)
   const syncWaitMs = Number.isFinite(rawSyncWait) && rawSyncWait >= 0 ? rawSyncWait : 40_000
   const signalFor = extra => options.signal ? AbortSignal.any([options.signal, extra.signal]) : extra.signal
+
+  async function runWithAsyncSubmitHandoff({ reqSignal, apiKey, model, kind, submit }) {
+    reqSignal?.throwIfAborted()
+    if (isStdio || !syncJobs || !(syncWaitMs > 0)) {
+      return { handedOff: false, submitted: await submit(reqSignal) }
+    }
+
+    const submitAbort = new AbortController()
+    let handedOff = false
+    const onClientAbort = () => {
+      if (!handedOff) submitAbort.abort(reqSignal?.reason)
+    }
+    reqSignal?.addEventListener('abort', onClientAbort, { once: true })
+
+    let settled = false
+    let resolvedValue = null
+    let rejectedError = null
+    const submitPromise = Promise.resolve().then(() => submit(submitAbort.signal))
+    const settledPromise = submitPromise.then(
+      (val) => { settled = true; resolvedValue = val },
+      (err) => { settled = true; rejectedError = err },
+    )
+
+    const waitController = new AbortController()
+    const waitSig = reqSignal ? AbortSignal.any([reqSignal, waitController.signal]) : waitController.signal
+    try {
+      await Promise.race([
+        settledPromise,
+        sleep(syncWaitMs, undefined, { signal: waitSig }).catch(() => {}),
+      ])
+    } finally {
+      waitController.abort()
+    }
+
+    if (settled) {
+      reqSignal?.removeEventListener('abort', onClientAbort)
+      if (rejectedError) throw rejectedError
+      return { handedOff: false, submitted: resolvedValue }
+    }
+
+    if (reqSignal?.aborted) {
+      reqSignal.removeEventListener('abort', onClientAbort)
+      submitAbort.abort(reqSignal.reason)
+      throw reqSignal.reason || new Error('Request aborted')
+    }
+
+    handedOff = true
+    reqSignal?.removeEventListener('abort', onClientAbort)
+    try {
+      const { jobId } = syncJobs.adoptAsyncSubmit({ apiKey, model, kind, promise: submitPromise })
+      return { handedOff: true, jobId }
+    } catch (err) {
+      submitAbort.abort(err)
+      throw err
+    }
+  }
 
   const getOptionalKey = () => {
     if (options.apiKey !== undefined) return String(options.apiKey || '').trim()
@@ -972,14 +1030,44 @@ export function createBrioiMcpServer(options = {}) {
           last_frame: params.last_frame ? (isStdio ? resolveUserPath(params.last_frame) : params.last_frame) : undefined,
           reference_files: (params.reference_files || []).map((f) => (isStdio && typeof f === 'string' ? resolveUserPath(f) : f)),
         }
-        const submitted = await submitVideoTask(spec, normalizedParams, {
+        const outcome = await runWithAsyncSubmitHandoff({
+          reqSignal: signalFor(extra),
           apiKey,
-          baseUrl: resolveBaseUrl(),
-          fetchImpl,
-          allowLocalFiles: isStdio,
-          signal: signalFor(extra),
+          model: spec.id,
+          kind: 'video',
+          submit: (signal) => submitVideoTask(spec, normalizedParams, {
+            apiKey,
+            baseUrl: resolveBaseUrl(),
+            fetchImpl,
+            allowLocalFiles: isStdio,
+            submitTimeoutMs,
+            signal,
+          }),
         })
 
+        if (outcome.handedOff) {
+          const payload = {
+            status: 'submitted',
+            taskId: outcome.jobId,
+            model: spec.id,
+            rawStatus: 'submitting',
+            estimate,
+            nextStep: `Submission is still completing on Brioi server (e.g. reference upload or automatic failover). Do NOT resubmit. Call get_task(task_id="${outcome.jobId}", wait_seconds=25) to retrieve the task ID or finished video.`,
+          }
+          return {
+            content: [{ type: 'text', text: jsonText(payload) }],
+            structuredContent: {
+              kind: 'video',
+              model: spec.id,
+              status: 'pending',
+              taskId: outcome.jobId,
+              pendingTaskIds: [outcome.jobId],
+              estimate,
+            },
+          }
+        }
+
+        const submitted = outcome.submitted
         return {
           content: [{
             type: 'text',
@@ -1044,15 +1132,44 @@ export function createBrioiMcpServer(options = {}) {
 
         enforceBudget({ kind: 'audio' }, params, estimate)
         const apiKey = requireKey()
-        const res = await submitAudioGeneration(params, {
-          apiKey,
-          baseUrl: resolveBaseUrl(),
-          fetchImpl,
-          allowLocalFiles: isStdio,
-          signal: signalFor(extra),
-        })
-
-        if (res.mode === 'async') {
+        const isAsyncAudio = params.model === 'seed-audio-1.5'
+        if (isAsyncAudio) {
+          const outcome = await runWithAsyncSubmitHandoff({
+            reqSignal: signalFor(extra),
+            apiKey,
+            model: params.model,
+            kind: 'audio',
+            submit: (signal) => submitAudioGeneration(params, {
+              apiKey,
+              baseUrl: resolveBaseUrl(),
+              fetchImpl,
+              allowLocalFiles: isStdio,
+              submitTimeoutMs,
+              signal,
+            }),
+          })
+          if (outcome.handedOff) {
+            const payload = {
+              status: 'submitted',
+              model: params.model,
+              taskId: outcome.jobId,
+              rawStatus: 'submitting',
+              estimate,
+              nextStep: `Submission is still completing on Brioi server. Do NOT resubmit. Call get_task(task_id="${outcome.jobId}", wait_seconds=20) to fetch the task ID or generated audio URL.`,
+            }
+            return {
+              content: [{ type: 'text', text: jsonText(payload) }],
+              structuredContent: {
+                kind: 'audio',
+                model: params.model,
+                status: 'pending',
+                taskId: outcome.jobId,
+                pendingTaskIds: [outcome.jobId],
+                estimate,
+              },
+            }
+          }
+          const res = outcome.submitted
           return {
             content: [{
               type: 'text',
@@ -1067,6 +1184,15 @@ export function createBrioiMcpServer(options = {}) {
             }],
           }
         }
+
+        const res = await submitAudioGeneration(params, {
+          apiKey,
+          baseUrl: resolveBaseUrl(),
+          fetchImpl,
+          allowLocalFiles: isStdio,
+          submitTimeoutMs,
+          signal: signalFor(extra),
+        })
 
         const urls = []
         const savedPaths = []

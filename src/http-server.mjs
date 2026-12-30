@@ -137,6 +137,7 @@ export function createBrioiHttpApp({
   verifyKeyOnline = true,
   syncWaitMs,
   syncTimeoutMs,
+  submitTimeoutMs,
   balanceCacheOptions,
 } = {}) {
   const cleanOrigin = publicOrigin.replace(/\/+$/, '')
@@ -328,6 +329,7 @@ export function createBrioiHttpApp({
       syncJobs: mode === 'remote' ? syncJobs : null,
       syncWaitMs,
       syncTimeoutMs,
+      submitTimeoutMs,
     })
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,

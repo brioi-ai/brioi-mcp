@@ -63,12 +63,19 @@ export async function assertSafeRemoteUrl(rawUrl) {
 
 export const DEFAULT_BASE_URL = 'https://vip.brioi.com'
 export const DEFAULT_SYNC_IMAGE_TIMEOUT_MS = 300_000
+export const DEFAULT_ASYNC_SUBMIT_TIMEOUT_MS = 135_000
 const MEDIA_VIEW_ALLOWED_HOSTS = new Set(['dl.brioi.com', 'media.brioi.com'])
 
 export function getSyncImageTimeoutMs() {
   const raw = Number(process.env.BRIOI_SYNC_IMAGE_TIMEOUT_MS)
   if (Number.isFinite(raw) && raw >= 10_000 && raw <= 600_000) return Math.floor(raw)
   return DEFAULT_SYNC_IMAGE_TIMEOUT_MS
+}
+
+export function getAsyncSubmitTimeoutMs() {
+  const raw = Number(process.env.BRIOI_ASYNC_SUBMIT_TIMEOUT_MS)
+  if (Number.isFinite(raw) && raw >= 10_000 && raw <= 300_000) return Math.floor(raw)
+  return DEFAULT_ASYNC_SUBMIT_TIMEOUT_MS
 }
 
 function isTransientNetworkError(err) {
@@ -926,6 +933,7 @@ export async function submitVideoTask(spec, params, {
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
   allowLocalFiles = false,
+  submitTimeoutMs = getAsyncSubmitTimeoutMs(),
   signal,
 }) {
   const uploadedRefs = []
@@ -957,7 +965,7 @@ export async function submitVideoTask(spec, params, {
     method: 'POST',
     headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(sub.body),
-    signal: requestSignal(signal, 45_000),
+    signal: requestSignal(signal, submitTimeoutMs),
   })
   const json = await parseJsonResponse(res, `Submit video task (${spec.id})`)
   const rawTaskId = json?.id || json?.task_id || json?.data?.id
@@ -997,6 +1005,7 @@ export async function submitAudioGeneration(params, {
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
   allowLocalFiles = false,
+  submitTimeoutMs = getAsyncSubmitTimeoutMs(),
   signal,
 }) {
   const model = String(params.model || 'seed-audio-1.5').trim()
@@ -1064,7 +1073,7 @@ export async function submitAudioGeneration(params, {
     method: 'POST',
     headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(body),
-    signal: requestSignal(signal, 45_000),
+    signal: requestSignal(signal, submitTimeoutMs),
   })
   const json = await parseJsonResponse(res, 'Submit Seed Audio 1.5 task')
   const rawTaskId = json?.id || json?.task_id || json?.data?.id
