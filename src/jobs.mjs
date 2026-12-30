@@ -121,7 +121,14 @@ export async function waitForTask(taskId, waitSec, interval, opts) {
     if (!opts?.syncJobs) {
       throw new Error('Hosted sync task IDs (mcp_sync:...) can only be retrieved from the remote MCP server https://mcp.brioi.com/mcp.')
     }
-    return opts.syncJobs.waitForJob(taskId, opts.apiKey, waitSec, opts.signal)
+    const startedMs = Date.now()
+    const job = await opts.syncJobs.waitForJob(taskId, opts.apiKey, waitSec, opts.signal)
+    if (job.status === 'delegated' && job.delegatedTaskId && !job.delegatedTaskId.startsWith('mcp_sync:')) {
+      const elapsedSec = (Date.now() - startedMs) / 1000
+      const remainingSec = Math.max(0, Math.min(45, Number(waitSec) || 0) - elapsedSec)
+      return waitForTask(job.delegatedTaskId, remainingSec, interval, opts)
+    }
+    return job
   }
   if (prefix === 'mj') interval = Math.max(interval, 5000)
   const deadline = Date.now() + Math.min(45, waitSec) * 1000

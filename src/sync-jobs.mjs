@@ -1,9 +1,12 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { sanitizeErrorText } from './brioi-client.mjs'
 
 const DEFAULT_JOB_TTL_SEC = 20 * 60 * 60 // 20 hours (matches media.brioi.com presigned URL TTL)
 const DEFAULT_MAX_GLOBAL_CONCURRENT = 12
 const DEFAULT_MAX_OWNER_CONCURRENT = 4
+const DEFAULT_MAX_GLOBAL_SUBMIT_HANDOFFS = 50
+const DEFAULT_MAX_OWNER_SUBMIT_HANDOFFS = 10
 
 function nowSec() {
   return Math.floor(Date.now() / 1000)
@@ -24,15 +27,21 @@ export class SyncJobManager {
     ttlSec = DEFAULT_JOB_TTL_SEC,
     maxGlobalConcurrent = DEFAULT_MAX_GLOBAL_CONCURRENT,
     maxOwnerConcurrent = DEFAULT_MAX_OWNER_CONCURRENT,
+    maxGlobalSubmitHandoffs = DEFAULT_MAX_GLOBAL_SUBMIT_HANDOFFS,
+    maxOwnerSubmitHandoffs = DEFAULT_MAX_OWNER_SUBMIT_HANDOFFS,
     onEvent = null,
   } = {}) {
     this.db = db
     this.ttlSec = ttlSec
     this.maxGlobalConcurrent = maxGlobalConcurrent
     this.maxOwnerConcurrent = maxOwnerConcurrent
+    this.maxGlobalSubmitHandoffs = maxGlobalSubmitHandoffs
+    this.maxOwnerSubmitHandoffs = maxOwnerSubmitHandoffs
     this.onEvent = typeof onEvent === 'function' ? onEvent : null
-    this.running = new Map() // jobId -> Promise<void>
+    this.running = new Map() // jobId -> Promise<void> (sync image renders)
     this.activeByOwner = new Map() // ownerHash -> number
+    this.runningSubmits = new Map() // jobId -> Promise<void> (lazy async submit handoffs)
+    this.activeSubmitsByOwner = new Map() // ownerHash -> number
     this.closed = false
 
     this.db.exec(`
@@ -44,6 +53,7 @@ export class SyncJobManager {
         status TEXT NOT NULL,
         urls_json TEXT NOT NULL DEFAULT '[]',
         inline_json TEXT,
+        delegated_task_id TEXT,
         error TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
@@ -52,12 +62,17 @@ export class SyncJobManager {
       CREATE INDEX IF NOT EXISTS idx_sync_jobs_expires ON sync_jobs(expires_at);
     `)
 
+    const cols = this.db.prepare('PRAGMA table_info(sync_jobs)').all().map((c) => c.name)
+    if (!cols.includes('delegated_task_id')) {
+      this.db.exec('ALTER TABLE sync_jobs ADD COLUMN delegated_task_id TEXT')
+    }
+
     // Any row still marked pending in SQLite at startup belonged to an earlier process.
     const now = nowSec()
     this.db.prepare(`
       UPDATE sync_jobs
       SET status = 'failed',
-          error = 'Server restarted while image was rendering. Check https://vip.brioi.com/usage-logs before retrying.',
+          error = 'Server restarted while task was in progress. Check https://vip.brioi.com/usage-logs before retrying.',
           updated_at = ?
       WHERE status = 'pending'
     `).run(now)
@@ -142,6 +157,88 @@ export class SyncJobManager {
     return { jobId, promise }
   }
 
+  // Adopt an already-in-flight async media submission (video/audio) when it exceeds the
+  // client wait budget so VIP can finish its 120s failover window without client timeouts.
+  adoptAsyncSubmit({ apiKey, model, kind = 'video', promise }) {
+    if (this.closed) throw new Error('Server is shutting down')
+    const ownerHash = sha256Hex(apiKey)
+    if (this.runningSubmits.size >= this.maxGlobalSubmitHandoffs) {
+      throw Object.assign(new Error('Server busy: too many slow media submissions in flight. Please retry shortly.'), { status: 429 })
+    }
+    const ownerCount = this.activeSubmitsByOwner.get(ownerHash) || 0
+    if (ownerCount >= this.maxOwnerSubmitHandoffs) {
+      throw Object.assign(new Error(`Too many pending media submissions for this key (limit ${this.maxOwnerSubmitHandoffs}). Poll existing task IDs with get_task first.`), { status: 429 })
+    }
+
+    const jobId = `mcp_sync:${randomBytes(16).toString('base64url')}`
+    const now = nowSec()
+    this.db.prepare(`
+      INSERT INTO sync_jobs (job_id, owner_hash, model, kind, status, urls_json, inline_json, delegated_task_id, error, created_at, updated_at, expires_at)
+      VALUES (?, ?, ?, ?, 'pending', '[]', NULL, NULL, NULL, ?, ?, ?)
+    `).run(jobId, ownerHash, String(model || ''), String(kind || 'video'), now, now, now + this.ttlSec)
+
+    this.activeSubmitsByOwner.set(ownerHash, ownerCount + 1)
+    const startedMs = Date.now()
+
+    const tracked = (async () => {
+      try {
+        const submitted = await promise
+        if (this.closed) return
+        const delegatedId = String(submitted?.taskId || '').trim()
+        if (!delegatedId || delegatedId.startsWith('mcp_sync:')) {
+          this.db.prepare(`
+            UPDATE sync_jobs
+            SET status = 'failed', error = ?, updated_at = ?
+            WHERE job_id = ?
+          `).run('Gateway did not return a valid task_id', nowSec(), jobId)
+          this.onEvent?.({
+            eventType: 'sync_failed',
+            model: String(model || ''),
+            status: 'failed',
+            ownerHash: ownerHash.slice(0, 16),
+            durationMs: Date.now() - startedMs,
+          })
+          return
+        }
+        this.db.prepare(`
+          UPDATE sync_jobs
+          SET status = 'delegated', delegated_task_id = ?, error = NULL, updated_at = ?
+          WHERE job_id = ?
+        `).run(delegatedId, nowSec(), jobId)
+        this.onEvent?.({
+          eventType: 'sync_complete',
+          model: String(model || ''),
+          status: 'delegated',
+          ownerHash: ownerHash.slice(0, 16),
+          durationMs: Date.now() - startedMs,
+        })
+      } catch (err) {
+        if (this.closed) return
+        const message = sanitizeErrorText(err?.message || err || 'Submission failed').slice(0, 600)
+        this.db.prepare(`
+          UPDATE sync_jobs
+          SET status = 'failed', error = ?, updated_at = ?
+          WHERE job_id = ?
+        `).run(message, nowSec(), jobId)
+        this.onEvent?.({
+          eventType: 'sync_failed',
+          model: String(model || ''),
+          status: 'failed',
+          ownerHash: ownerHash.slice(0, 16),
+          durationMs: Date.now() - startedMs,
+        })
+      } finally {
+        this.runningSubmits.delete(jobId)
+        const left = (this.activeSubmitsByOwner.get(ownerHash) || 1) - 1
+        if (left <= 0) this.activeSubmitsByOwner.delete(ownerHash)
+        else this.activeSubmitsByOwner.set(ownerHash, left)
+      }
+    })()
+
+    this.runningSubmits.set(jobId, tracked)
+    return { jobId, promise: tracked }
+  }
+
   getJob(jobId, apiKey) {
     if (this.closed) return null
     const row = this.db.prepare('SELECT * FROM sync_jobs WHERE job_id = ?').get(String(jobId || '').trim())
@@ -160,7 +257,8 @@ export class SyncJobManager {
       kind: row.kind,
       model: row.model,
       taskId: row.job_id,
-      rawStatus: row.status === 'pending' ? 'rendering' : row.status,
+      delegatedTaskId: row.delegated_task_id || null,
+      rawStatus: row.status === 'pending' ? (row.kind === 'image' ? 'rendering' : 'submitting') : row.status,
       urls,
       inlineBlocks,
       items,
@@ -175,7 +273,7 @@ export class SyncJobManager {
     }
     if (current.status !== 'pending' || !(waitSeconds > 0)) return current
 
-    const live = this.running.get(current.taskId)
+    const live = this.running.get(current.taskId) || this.runningSubmits.get(current.taskId)
     if (!live) return this.getJob(jobId, apiKey) || current
 
     const waitMs = Math.min(45, Math.max(0, Number(waitSeconds) || 0)) * 1000
