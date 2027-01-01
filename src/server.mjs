@@ -913,8 +913,8 @@ export function createBrioiMcpServer(options = {}) {
               }
               const cap = spec.kind === 'image' ? spec.maxRefImages : spec.maxRefFiles
               if (Number(cap) > 0) maxFiles = Math.min(maxFiles, Number(cap), 10)
-            } else if (model === 'gemini-3.8-flash-tts') {
-              throw new Error('gemini-3.8-flash-tts is text-to-speech only and does not accept reference media.')
+            } else if (model === 'gemini-3.8-flash-tts' || model === 'gemini-3.8-flash-lite-tts') {
+              throw new Error(`${model} is text-to-speech only and does not accept reference media.`)
             } else if (model === 'seed-audio-1.5') {
               resolvedModelId = 'seed-audio-1.5'
               if (!allowedKinds) allowedKinds = ['audio', 'image', 'video']

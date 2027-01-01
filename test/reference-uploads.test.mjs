@@ -339,6 +339,16 @@ test('Browser upload page E2E: non-burning GET/peek -> atomic exchange cookie ->
     const token = new URL(startData.upload_url).hash.replace(/^#t=/, '')
     assert.ok(token.length >= 32)
 
+    // 1b. TTS-only models (both Flash and Flash Lite) reject reference media uploads at $0
+    for (const ttsModel of ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']) {
+      const ttsUpload = await rpc(`${origin}/mcp`, 'tools/call', {
+        name: 'start_reference_upload',
+        arguments: { purpose: 'voice clone', model: ttsModel },
+      }, authA)
+      assert.equal(ttsUpload.json.result.isError, true)
+      assert.match(ttsUpload.json.result.content[0].text, /text-to-speech only/i)
+    }
+
     // 2. Calling generate_image with unverified/empty reference_set_id MUST fail at $0 (no silent text-to-image!)
     const emptyGen = await rpc(`${origin}/mcp`, 'tools/call', {
       name: 'generate_image',

@@ -149,3 +149,60 @@ test('2K-floor per_call image models fall back to first published tier and inclu
   assert.equal(badTier.estimatedUsd, null)
   assert.match(badTier.note, /No price for image tier 1K/)
 })
+
+test('seed-audio-1.5 supports both split video dubbing/ref keys and legacy merged key', () => {
+  const splitSeedAudio = {
+    id: 'seed-audio-1.5',
+    name: 'Seed Audio 1.5',
+    billing: 'per_second',
+    perSecondUsd: {
+      '音频分轨': 0.0007,
+      '视频翻配': 0.009,
+      '含视频参考': 0.0135,
+      '文生/多模态配音': 0.0022,
+    },
+    perSecondCny: {
+      '音频分轨': 0.004998,
+      '视频翻配': 0.06,
+      '含视频参考': 0.09,
+      '文生/多模态配音': 0.015,
+    },
+  }
+
+  const dub = estimateModelCost(splitSeedAudio, { mode: 'dubbing_video', seconds: 10 })
+  assert.equal(dub.tier, '视频翻配')
+  assert.equal(dub.estimatedUsd, 0.09)
+  assert.equal(dub.estimatedCny, 0.6)
+
+  // Explicit mode=dubbing_video must not be overridden when video_url is also provided
+  const dubWithUrl = estimateModelCost(splitSeedAudio, {
+    mode: 'dubbing_video',
+    video_url: 'https://example.com/clip.mp4',
+    seconds: 10,
+  })
+  assert.equal(dubWithUrl.tier, '视频翻配')
+  assert.equal(dubWithUrl.estimatedUsd, 0.09)
+
+  // Inferred dubbing when dubbing_config + video_url are provided without explicit mode
+  const inferredDub = estimateModelCost(splitSeedAudio, {
+    video_url: 'https://example.com/clip.mp4',
+    dubbing_config: { target_language: 'en' },
+    seconds: 10,
+  })
+  assert.equal(inferredDub.tier, '视频翻配')
+  assert.equal(inferredDub.estimatedUsd, 0.09)
+
+  const vidRef = estimateModelCost(splitSeedAudio, { mode: 'video_reference_to_audio', seconds: 10 })
+  assert.equal(vidRef.tier, '含视频参考')
+  assert.equal(vidRef.estimatedUsd, 0.135)
+  assert.equal(vidRef.estimatedCny, 0.9)
+
+  // Legacy merged key still works cleanly
+  const legacySeedAudio = {
+    id: 'seed-audio-1.5',
+    billing: 'per_second',
+    perSecondUsd: { '含视频参考/翻配': 0.015, '文生/多模态配音': 0.0037 },
+  }
+  assert.equal(estimateModelCost(legacySeedAudio, { mode: 'dubbing_video', seconds: 10 }).estimatedUsd, 0.15)
+  assert.equal(estimateModelCost(legacySeedAudio, { mode: 'video_reference_to_audio', seconds: 10 }).estimatedUsd, 0.15)
+})
