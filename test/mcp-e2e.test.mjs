@@ -4,7 +4,7 @@ import test from 'node:test'
 import { resetAllCaches } from '../src/catalog.mjs'
 import { createBrioiHttpApp } from '../src/http-server.mjs'
 
-function makeMockFetch() {
+function makeMockFetch(uploadedBodies = []) {
   let uploadCount = 0
   return async (url, init) => {
     const s = String(url)
@@ -25,7 +25,8 @@ function makeMockFetch() {
             displayZh: '¥0.7248/秒',
             supportedProtocols: ['openai-video'],
           },
-          { id: 'gemini-3.8-flash-tts', billing: 'per_call', perCallUsd: 0.0135, perCallCny: 0.09 },
+          { id: 'gemini-3.8-flash-tts', billing: 'per_million_tokens', inputPer1MTokensUsd: 0.59, outputPer1MTokensUsd: 10.62 },
+          { id: 'gemini-3.8-flash-lite-tts', billing: 'per_million_tokens', inputPer1MTokensUsd: 0.59, outputPer1MTokensUsd: 7.08 },
           {
             id: 'nano-banana-3',
             name: 'Nano Banana 3',
@@ -88,6 +89,7 @@ function makeMockFetch() {
     }
     if (s.startsWith('https://up.brioi.com/presigned-put-')) {
       assert.equal(init?.method, 'PUT')
+      uploadedBodies.push(Buffer.isBuffer(init?.body) ? init.body : Buffer.from(init?.body || ''))
       return new Response('', { status: 200 })
     }
     if (s.includes('/v1beta/models/nano-banana-3:generateContent')) {
@@ -100,6 +102,15 @@ function makeMockFetch() {
       const fakePcm = Buffer.alloc(480, 0).toString('base64')
       return new Response(JSON.stringify({
         candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: fakePcm } }] } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (s.includes('/v1beta/models/gemini-3.8-flash-lite-tts:generateContent')) {
+      const wav = Buffer.alloc(44 + 480, 0)
+      wav.write('RIFF', 0, 'ascii')
+      wav.writeUInt32LE(36 + 480, 4)
+      wav.write('WAVE', 8, 'ascii')
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: wav.toString('base64') } }] } }],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
     return new Response('not found', { status: 404 })
@@ -121,13 +132,14 @@ async function rpc(url, method, params = {}, headers = {}) {
 
 test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk- & tools/call', async () => {
   resetAllCaches()
+  const uploadedBodies = []
   const { server, store } = createBrioiHttpApp({
     publicOrigin: 'http://127.0.0.1:0',
     consentUrl: 'https://vip.brioi.com/oauth/mcp',
     dbPath: ':memory:',
     oauthSecret: 'e2e-secret-32-bytes-minimum-length',
     baseUrl: 'https://vip.brioi.com',
-    fetchImpl: makeMockFetch(),
+    fetchImpl: makeMockFetch(uploadedBodies),
     verifyKeyOnline: true,
   })
 
@@ -297,6 +309,30 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
     assert.equal(ttsObj.status, 'completed')
     assert.equal(ttsObj.urls.length, 1)
     assert.match(ttsObj.urls[0], /^https:\/\/media\.brioi\.com\/tmp\/upload-/)
+
+    // 5c2. gemini-3.8-flash-lite-tts is accepted by generate_audio (dry_run and RIFF/WAVE passthrough upload)
+    const ttsLiteDry = await rpc(`${origin}/mcp`, 'tools/call', {
+      name: 'generate_audio',
+      arguments: { prompt: 'Hello Brioi Lite', model: 'gemini-3.8-flash-lite-tts', voice: 'Leda', dry_run: true },
+    }, authHeaders)
+    assert.equal(ttsLiteDry.json.result.isError, undefined)
+    const ttsLiteObj = JSON.parse(ttsLiteDry.json.result.content[0].text)
+    assert.equal(ttsLiteObj.dryRun, true)
+    assert.equal(ttsLiteObj.model, 'gemini-3.8-flash-lite-tts')
+
+    const ttsLiteLive = await rpc(`${origin}/mcp`, 'tools/call', {
+      name: 'generate_audio',
+      arguments: { prompt: 'Hello Brioi Lite', model: 'gemini-3.8-flash-lite-tts', voice: 'Leda' },
+    }, authHeaders)
+    assert.equal(ttsLiteLive.json.result.isError, undefined)
+    const ttsLiteLiveObj = JSON.parse(ttsLiteLive.json.result.content[0].text)
+    assert.equal(ttsLiteLiveObj.status, 'completed')
+    assert.equal(ttsLiteLiveObj.urls.length, 1)
+    // Verify RIFF/WAVE payload was NOT double-wrapped with an extra 44-byte WAV header
+    const lastAudio = uploadedBodies[uploadedBodies.length - 1]
+    assert.equal(lastAudio.length, 44 + 480)
+    assert.equal(lastAudio.subarray(0, 4).toString('ascii'), 'RIFF')
+    assert.equal(lastAudio.subarray(8, 12).toString('ascii'), 'WAVE')
 
     // 6. Direct Bearer sk- passthrough also works and returns curlCommand + absolute timestamps
     const directUp = await rpc(`${origin}/mcp`, 'tools/call', {

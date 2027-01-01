@@ -109,3 +109,43 @@ test('input duration billing is independent of reference tier selection', () => 
     assert.equal(estimateModelCost({ ...rates, id }, params).estimatedUsd, 1)
   }
 })
+
+test('2K-floor per_call image models fall back to first published tier and include per-request reference image fees', () => {
+  const klingImg = {
+    id: 'kling-image-4.0',
+    name: 'Kling Image 4.0',
+    billing: 'per_call',
+    perCallUsd: 0.0377,
+    perCallCny: 0.25128,
+    perCallTiersUsd: [
+      { label: '2K', priceUsd: 0.0377 },
+      { label: '4K', priceUsd: 0.0565 },
+      { label: '8K', priceUsd: 0.0942 },
+    ],
+    perCallTiersCny: [
+      { label: '2K', priceCny: 0.25128 },
+      { label: '4K', priceCny: 0.37692 },
+      { label: '8K', priceCny: 0.6282 },
+    ],
+    refImagePriceUsd: 0.00188,
+    refImagePriceCny: 0.01256,
+  }
+  const defQuote = estimateModelCost(klingImg, {})
+  assert.equal(defQuote.tier, '2K')
+  assert.equal(defQuote.estimatedUsd, 0.0377)
+
+  const autoQuote = estimateModelCost(klingImg, { size: 'auto' })
+  assert.equal(autoQuote.tier, '2K')
+
+  const withRefs = estimateModelCost(klingImg, { size: '4K', count: 2, reference_count: 3 })
+  assert.equal(withRefs.tier, '4K')
+  assert.equal(withRefs.referenceImages, 3)
+  assert.equal(withRefs.refUnitUsd, 0.00188)
+  // 2 * 0.0565 + 3 * 0.00188 = 0.113 + 0.00564 = 0.11864 -> 0.1186
+  assert.equal(withRefs.estimatedUsd, 0.1186)
+
+  // Explicit nonexistent tier still fails closed
+  const badTier = estimateModelCost(klingImg, { size: '1K' })
+  assert.equal(badTier.estimatedUsd, null)
+  assert.match(badTier.note, /No price for image tier 1K/)
+})

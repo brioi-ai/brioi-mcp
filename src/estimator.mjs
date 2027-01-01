@@ -32,16 +32,22 @@ const audioRates = {
   dubbing_video: '含视频参考/翻配', text_to_audio: '文生/多模态配音', reference_to_audio: '文生/多模态配音',
 }
 
-function imageTier(model, params) {
+function imageTier(model, params, rateMap) {
   const seedream = model.id.startsWith('seedream-')
-  let size = String(params.size || params.resolution || (seedream ? '2K' : '1K')).toUpperCase()
+  const explicitSize = params.size || params.resolution
+  let size = String(explicitSize || (seedream ? '2K' : '1K')).toUpperCase()
   const pixels = /^(\d+)X(\d+)$/.exec(size)
   if (pixels) {
     const max = Math.max(+pixels[1], +pixels[2])
     if (seedream) size = max <= 1792 ? '1K' : '2K'
     else size = max <= 1536 ? '1K' : max <= 3072 ? '2K' : '4K'
   }
+  const isDefaultTier = !explicitSize || size === 'AUTO'
   if (size === 'AUTO') size = '1K'
+  if (isDefaultTier && rateMap && typeof rateMap === 'object' && !pickRateFromMap(rateMap, size)) {
+    const firstKey = Object.keys(rateMap).find(k => Number(rateMap[k]) > 0)
+    if (firstKey) size = firstKey.toUpperCase()
+  }
   const refs = params.reference_count ?? ((params.source_urls?.length || 0) + (params.source_paths?.length || 0))
   if (model.id === 'seedream-5.5' && refs) size += '·' + Math.min(refs, 10) + '图' + (refs >= 10 ? '+' : '')
   return size
@@ -236,12 +242,19 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
   if (billing === 'per_call') {
     const usdRates = tierRates(model, 'Usd')
     const cnyRates = tierRates(model, 'Cny')
-    const tier = typeof usdRates === 'object' || typeof cnyRates === 'object' ? imageTier(model, params) : 'default'
+    const rateMap = typeof usdRates === 'object' ? usdRates : (typeof cnyRates === 'object' ? cnyRates : null)
+    const tier = rateMap ? imageTier(model, params, rateMap) : 'default'
     const usd = typeof usdRates === 'object' ? pickRateFromMap(usdRates, tier)?.rate : usdRates
     const cny = typeof cnyRates === 'object' ? pickRateFromMap(cnyRates, tier)?.rate : cnyRates
     if (!(usd > 0 || cny > 0)) return unknown(model, 'No price for image tier ' + tier)
     const unitUsd = usd > 0 ? usd : cny / rate
     const unitCny = cny > 0 ? cny : unitUsd * rate
+    const refCount = Math.max(0, Number(params.reference_count ?? ((params.source_urls?.length || 0) + (params.source_paths?.length || 0))))
+    const refUsdRate = Number(model.refImagePriceUsd || 0) || (Number(model.refImagePriceCny || 0) > 0 ? Number(model.refImagePriceCny) / rate : 0)
+    const refCnyRate = Number(model.refImagePriceCny || 0) || (refUsdRate > 0 ? refUsdRate * rate : 0)
+    const hasRefFee = refCount > 0 && refUsdRate > 0
+    const totalUsd = unitUsd * count + (hasRefFee ? refUsdRate * refCount : 0)
+    const totalCny = unitCny * count + (hasRefFee ? refCnyRate * refCount : 0)
 
     return {
       model: model.id,
@@ -251,8 +264,9 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
       count,
       unitUsd: roundMoney(unitUsd, 5),
       unitCny: roundMoney(unitCny, 4),
-      estimatedUsd: roundMoney(unitUsd * count, 4),
-      estimatedCny: roundMoney(unitCny * count, 4),
+      ...(hasRefFee ? { referenceImages: refCount, refUnitUsd: roundMoney(refUsdRate, 5), refUnitCny: roundMoney(refCnyRate, 4) } : {}),
+      estimatedUsd: roundMoney(totalUsd, 4),
+      estimatedCny: roundMoney(totalCny, 4),
       officialReference: model.officialReference || null,
     }
   }
