@@ -10,8 +10,16 @@ function roundMoney(value, digits = 4) {
 
 function pickRateFromMap(map, hint) {
   if (!map) return null
-  const key = Object.keys(map).find(k => k.toLowerCase() === String(hint).toLowerCase())
-    ?? (Object.hasOwn(map, '*') ? '*' : null)
+  const hints = Array.isArray(hint) ? hint : [hint]
+  let key = null
+  for (const h of hints) {
+    const found = Object.keys(map).find(k => k.toLowerCase() === String(h).toLowerCase())
+    if (found && Number(map[found]) > 0) {
+      key = found
+      break
+    }
+  }
+  if (!key && Object.hasOwn(map, '*')) key = '*'
   return key && Number(map[key]) > 0 ? { tier: key, rate: Number(map[key]) } : null
 }
 
@@ -28,8 +36,11 @@ function unknown(model, note) {
 }
 
 const audioRates = {
-  separate_audio: '音频分轨', video_reference_to_audio: '含视频参考/翻配',
-  dubbing_video: '含视频参考/翻配', text_to_audio: '文生/多模态配音', reference_to_audio: '文生/多模态配音',
+  separate_audio: ['音频分轨'],
+  video_reference_to_audio: ['含视频参考', '含视频参考/翻配'],
+  dubbing_video: ['视频翻配', '含视频参考/翻配'],
+  text_to_audio: ['文生/多模态配音'],
+  reference_to_audio: ['文生/多模态配音'],
 }
 
 function imageTier(model, params, rateMap) {
@@ -166,7 +177,10 @@ export function estimateModelCost(model, params = {}, exchangeRate = DEFAULT_USD
     const seconds = Math.max(1, Number(params.duration ?? params.seconds ?? 5))
     const hasVideo = !!(params.has_reference_video || params.reference_video_seconds)
     const audio = model.id === 'seed-audio-1.5'
-    const mode = params.video_url ? 'video_reference_to_audio' : (params.mode || params.resolution || 'text_to_audio')
+    const mode = params.mode
+      || (params.video_url
+        ? (params.dubbing_config ? 'dubbing_video' : 'video_reference_to_audio')
+        : (params.resolution || 'text_to_audio'))
     const tierHint = audio ? (audioRates[mode] || mode) : params.resolution
     const referenceVideoSeconds = billableReferenceSeconds(model.id, hasVideo, params.reference_video_seconds)
     if (referenceVideoSeconds === null) return unknown(model, 'Provide valid total reference_video_seconds for this model.')
