@@ -734,7 +734,7 @@ export function createBrioiHttpApp({
 
       // ---- Browser Reference Media Upload Page & API (/upload, /upload-api/*) ----
 
-      if (uploadPageEnabled && path === '/upload' && req.method === 'GET') {
+      if (uploadPageEnabled && path === '/upload' && (req.method === 'GET' || req.method === 'HEAD')) {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -743,7 +743,7 @@ export function createBrioiHttpApp({
           'X-Frame-Options': 'DENY',
           'Content-Security-Policy': `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:; connect-src ${uploadCspConnect}; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,
         })
-        return res.end(UPLOAD_PAGE_HTML)
+        return res.end(req.method === 'HEAD' ? undefined : UPLOAD_PAGE_HTML)
       }
 
       if (uploadPageEnabled && path === '/upload-api/peek' && req.method === 'POST') {
