@@ -145,6 +145,13 @@ export const GALLERY_HTML = `<!doctype html>
 </body>
 </html>`
 
+export const GALLERY_CSP_RESOURCE_DOMAINS = Object.freeze([
+  'https://media.brioi.com',
+  'https://dl.brioi.com',
+  'https://vip.brioi.com',
+  'https://brioi.com',
+])
+
 export function registerGalleryResource(server) {
   server.registerResource(
     'brioi-media-gallery',
@@ -156,6 +163,13 @@ export function registerGalleryResource(server) {
           uri: GALLERY_RESOURCE_URI,
           mimeType: GALLERY_MIME_TYPE,
           text: GALLERY_HTML,
+          _meta: {
+            ui: {
+              csp: {
+                resourceDomains: [...GALLERY_CSP_RESOURCE_DOMAINS],
+              },
+            },
+          },
         },
       ],
     }),

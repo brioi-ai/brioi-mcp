@@ -13,6 +13,51 @@ export const MAX_IMAGE_OR_AUDIO_BYTES = 50 * 1024 * 1024 // 50 MiB
 export const MAX_VIDEO_BYTES = 200 * 1024 * 1024 // 200 MiB
 export const MAX_INLINE_PREVIEW_BYTES = 1_500_000 // ~1.5 MB fallback threshold
 
+export const ALLOWED_UPLOAD_MIME_CATEGORIES = Object.freeze({
+  'image/jpeg': 'image',
+  'image/png': 'image',
+  'image/webp': 'image',
+  'image/gif': 'image',
+  'video/mp4': 'video',
+  'video/quicktime': 'video',
+  'video/webm': 'video',
+  'audio/mpeg': 'audio',
+  'audio/wav': 'audio',
+  'audio/mp4': 'audio',
+  'audio/aac': 'audio',
+  'audio/ogg': 'audio',
+})
+
+const HEIF_FTYP_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1'])
+const AVIF_FTYP_BRANDS = new Set(['avif', 'avis'])
+
+export function normalizeUploadMime(rawMime) {
+  const clean = String(rawMime || '').split(';')[0].trim().toLowerCase()
+  switch (clean) {
+    case 'image/jpg':
+      return 'image/jpeg'
+    case 'video/x-quicktime':
+      return 'video/quicktime'
+    case 'audio/mp3':
+      return 'audio/mpeg'
+    case 'audio/x-wav':
+    case 'audio/wave':
+      return 'audio/wav'
+    case 'audio/x-m4a':
+    case 'audio/m4a':
+      return 'audio/mp4'
+    case 'audio/x-aac':
+      return 'audio/aac'
+    default:
+      return clean
+  }
+}
+
+export function uploadCategoryFromMime(rawMime) {
+  const normalized = normalizeUploadMime(rawMime)
+  return ALLOWED_UPLOAD_MIME_CATEGORIES[normalized] || null
+}
+
 const EXT_TO_MIME = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -80,6 +125,16 @@ export function detectMimeFromBuffer(buf, filenameHint = '') {
     }
     if (buf.subarray(4, 8).toString('ascii') === 'ftyp') {
       const brand = buf.subarray(8, 12).toString('ascii')
+      const brandLower = brand.toLowerCase()
+      if (HEIF_FTYP_BRANDS.has(brandLower)) return 'image/heic'
+      if (AVIF_FTYP_BRANDS.has(brandLower)) return 'image/avif'
+      // Inspect compatible brands inside the ftyp box (bytes 16..boxSize) for HEIC/AVIF wrapped under mif1/iso*
+      const boxSize = Math.min(buf.length, Math.max(16, buf.readUInt32BE(0) || 64), 64)
+      for (let offset = 16; offset + 4 <= boxSize; offset += 4) {
+        const compat = buf.subarray(offset, offset + 4).toString('ascii').toLowerCase()
+        if (HEIF_FTYP_BRANDS.has(compat)) return 'image/heic'
+        if (AVIF_FTYP_BRANDS.has(compat)) return 'image/avif'
+      }
       if (brand === 'qt  ') return 'video/quicktime'
       if (brand === 'M4A ' || brand === 'M4B ') return 'audio/mp4'
       const ext = extname(filenameHint).toLowerCase()
@@ -128,7 +183,10 @@ export async function readLocalMediaFile(filePath, { allowedCategories = ['image
   }
   const bytes = await readFile(absPath)
   const mimeType = detectMimeFromBuffer(bytes, absPath)
-  const category = mediaCategoryFromMime(mimeType)
+  if (mimeType === 'image/heic' || mimeType === 'image/avif') {
+    throw new Error(`Unsupported image format (${mimeType}) for ${basename(absPath)}. Please convert HEIC/AVIF to JPEG, PNG, or WebP first.`)
+  }
+  const category = uploadCategoryFromMime(mimeType)
   if (!mimeType || !category || !allowedCategories.includes(category)) {
     throw new Error(`Unsupported media file type (${basename(absPath)}). Supported: PNG/JPEG/WebP/GIF, MP4/MOV/WebM, MP3/WAV/M4A/AAC/OGG.`)
   }

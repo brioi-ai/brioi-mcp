@@ -6,11 +6,15 @@ import { BalanceCache } from './balance-cache.mjs'
 import { validateImageOptions } from './midjourney.mjs'
 import { checkImageCount, checkPrompt, videoReferenceRules } from './media-limits.mjs'
 import {
+  DEFAULT_CHAT_FILE_HOST_ALLOWLIST,
+  MAX_REMOTE_DOWNLOAD_BYTES,
   assertSafeRemoteUrl,
   buildMediaViewUrl,
+  downloadChatAttachment,
   downloadMediaUrl,
   fetchAvailableModelIds,
   fetchTokenUsage,
+  isHostInAllowlist,
   videoParams,
   getAsyncSubmitTimeoutMs,
   getBaseUrl,
@@ -23,6 +27,7 @@ import {
   submitAudioGeneration,
   submitVideoTask,
   uploadBufferToBrioiMedia,
+  verifyObjectEtagUnchanged,
 } from './brioi-client.mjs'
 import {
   resolveQuote,
@@ -80,10 +85,52 @@ const SERVER_INSTRUCTIONS = [
   '1. Always call search_models or get_model to inspect live model IDs, parameters, and current pricing instead of guessing from memory.',
   '2. Before paid video or high-resolution image jobs, call estimate_cost (or pass dry_run: true) and confirm the estimated budget with the user. High-cost requests require confirm_high_cost: true.',
   '3. Video and Seed Audio jobs are asynchronous and may take 30s-5m. Submit with generate_video/generate_audio and follow up with get_task(task_id, wait_seconds). Check billing separately if a result is unavailable.',
-  '4. For local reference images/videos/audio in remote HTTP mode, call prepare_upload to get a free presigned PUT uploadUrl (images/audio 5 min, video 30 min, publicUrl 20h), upload the file, and pass the resulting publicUrl.',
+  '4. For reference images/videos/audio: on local stdio pass local file paths; in shell/IDE clients (Claude Code/Codex/Cursor) call prepare_upload and run its curlCommand; in ChatGPT when the user attached file(s) in the composer, call import_chat_file first; in Claude, mobile, video/audio, multi-file, or when attachment import fails/returns a placeholder, call start_reference_upload to share a browser upload link, wait for the user to finish, then call get_reference_upload(upload_session_id) and pass reference_set_id (or asset:<id>) to generate_*. Never ask chat users to run curl or use third-party hosts, never guess recent uploads from another session, and never drop missing reference files to silently run paid text-only generation.',
   '5. Poll pendingTaskIds with get_task. Never regenerate a whole partial batch or assume cancellation refunded accepted tasks. max_cost_usd applies to estimated usage only.',
   '6. Do not claim mainland China direct routing or bypasses in public copy; describe Brioi as a multi-node high-availability AI API gateway.',
 ].join('\n')
+
+function isAssetReference(raw) {
+  const str = typeof raw === 'string' ? raw.trim() : typeof raw?.url === 'string' ? raw.url.trim() : ''
+  return /^asset:ast_[A-Za-z0-9_-]{8,}$/.test(str)
+}
+
+function shellSingleQuote(value) {
+  return `'${String(value || '').replaceAll("'", "'\\''")}'`
+}
+
+function buildCurlUploadCommand({ uploadUrl, contentType, filename }) {
+  const safeName = String(filename || '').trim().replace(/[\r\n\0/\\]+/g, '_')
+  const filePathHint = safeName ? `./${safeName}` : '<path-to-file>'
+  return `curl -fsS -X PUT ${shellSingleQuote(uploadUrl)} -H ${shellSingleQuote(`Content-Type: ${contentType}`)} --data-binary ${shellSingleQuote(`@${filePathHint}`)}`
+}
+
+function detectChatAttachmentPlaceholder(item, allowlist) {
+  const fileId = String(item?.file_id || '').trim()
+  const rawUrl = String(item?.download_url || '').trim()
+  if (!fileId || !rawUrl) {
+    return 'Attachment is missing required file_id or download_url.'
+  }
+  if (/chat_upload/i.test(fileId) || /chat_upload/i.test(rawUrl)) {
+    return 'Client passed a placeholder ("chat_upload") instead of a downloadable attachment URL.'
+  }
+  if (/^(?:sandbox:|file:|\/mnt\/|\/tmp\/|[a-z]:\\)/i.test(rawUrl)) {
+    return 'Client passed a local/sandbox path instead of a downloadable HTTPS URL.'
+  }
+  let parsed
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return 'Attachment download_url is not a valid URL.'
+  }
+  if (parsed.protocol !== 'https:') {
+    return 'Attachment download_url must use HTTPS.'
+  }
+  if (!isHostInAllowlist(parsed.hostname, allowlist)) {
+    return `Attachment host "${parsed.hostname}" is not in the allowed ChatGPT attachment host list.`
+  }
+  return null
+}
 
 function jsonText(obj) {
   return JSON.stringify(obj, null, 2)
@@ -129,6 +176,15 @@ export function createBrioiMcpServer(options = {}) {
   const openMediaImpl = options.openMediaImpl || openSavedMedia
   const pollIntervalMs = options.pollIntervalMs ?? 2500
   const syncJobs = options.syncJobs || null
+  const uploadSessions = options.uploadSessions || null
+  const publicOrigin = String(options.publicOrigin || 'https://mcp.brioi.com').replace(/\/+$/, '')
+  const uploadPageEnabled = Boolean(options.uploadPageEnabled && uploadSessions && !isPublicOnly && !isStdio)
+  const chatFileImportEnabled = Boolean(options.chatFileImportEnabled && uploadSessions && !isPublicOnly && !isStdio)
+  const chatFileHostAllowlist = Array.isArray(options.chatFileHostAllowlist) && options.chatFileHostAllowlist.length > 0
+    ? options.chatFileHostAllowlist
+    : DEFAULT_CHAT_FILE_HOST_ALLOWLIST
+  const lookupImpl = options.lookupImpl
+  const onTelemetry = typeof options.onTelemetry === 'function' ? options.onTelemetry : null
   const clientIp = String(options.clientIp || '').trim()
   const balanceCache = options.balanceCache === false ? null : (options.balanceCache || (isStdio ? new BalanceCache() : null))
   const syncTimeoutMs = options.syncTimeoutMs ?? getSyncImageTimeoutMs()
@@ -208,6 +264,232 @@ export function createBrioiMcpServer(options = {}) {
       )
     }
     return key
+  }
+
+  const requireAuth = () => {
+    const key = requireKey()
+    if (options.auth && options.auth.apiKey) {
+      return options.auth
+    }
+    return { authType: 'api_key', apiKey: key, grantId: '', clientId: isStdio ? 'stdio' : 'direct-key', scope: 'mcp' }
+  }
+
+  async function resolveToolReferences({ kind, params, spec = null, isDryRun = false, signal }) {
+    const hasSetId = Boolean(params.reference_set_id)
+    const hasLegacyRefs = kind === 'image'
+      ? Boolean(params.source_urls?.length || params.source_paths?.length)
+      : kind === 'video'
+        ? Boolean(params.first_frame || params.last_frame || params.reference_files?.length)
+        : Boolean(params.audio_urls?.length || params.image_url || params.video_url)
+
+    if (hasSetId && hasLegacyRefs) {
+      throw new Error('Do not mix reference_set_id with direct URL or path reference fields. Pass either reference_set_id or explicit references.')
+    }
+
+    const hasInlineAssetRefs = kind === 'image'
+      ? (params.source_urls || []).some((u) => isAssetReference(u))
+      : kind === 'video'
+        ? isAssetReference(params.first_frame) || isAssetReference(params.last_frame) || (params.reference_files || []).some((r) => isAssetReference(r))
+        : isAssetReference(params.image_url) || isAssetReference(params.video_url) || (params.audio_urls || []).some((u) => isAssetReference(u))
+
+    if (!hasSetId && !hasInlineAssetRefs) {
+      return params
+    }
+    if (!uploadSessions) {
+      throw new Error('reference_set_id and asset:... references are only available on the hosted remote MCP server.')
+    }
+
+    const auth = requireAuth()
+    const now = Math.floor(Date.now() / 1000)
+    const verifyAssetLive = async (asset) => {
+      if (!isDryRun && asset.etag && now <= Number(asset.putExpiresAt || 0) + 10) {
+        await verifyObjectEtagUnchanged(asset.publicUrl, {
+          expectedSize: asset.size,
+          expectedEtag: asset.etag,
+          fetchImpl,
+          signal,
+        })
+      }
+    }
+
+    const checkGemini8kInlineSize = (asset) => {
+      if (kind !== 'image' || spec?.protocol !== 'gemini_sync') return
+      const sizeUpper = String(params.size || spec.defaultSize || '1K').toUpperCase()
+      const mustInline = Array.isArray(spec.requiresInlineRefForSizes)
+        && spec.requiresInlineRefForSizes.map((s) => s.toUpperCase()).includes(sizeUpper)
+      if (mustInline && Number(asset.size) > MAX_REMOTE_DOWNLOAD_BYTES) {
+        throw new Error(`Reference image "${asset.assetId}" (${(asset.size / 1048576).toFixed(1)} MiB) exceeds the 25 MiB inline limit for ${spec.id} ${sizeUpper}. Resize under 25 MiB or select 1K–4K.`)
+      }
+    }
+
+    if (hasSetId) {
+      const resolvedSet = uploadSessions.resolveReferenceSetForOwner({
+        referenceSetId: params.reference_set_id,
+        auth,
+      })
+      for (const asset of resolvedSet.assets) {
+        await verifyAssetLive(asset)
+      }
+
+      if (kind === 'image') {
+        for (const asset of resolvedSet.assets) {
+          if (asset.kind !== 'image') {
+            throw new Error(`generate_image only accepts image assets, but reference set "${params.reference_set_id}" contains a ${asset.kind} file ("${asset.assetId}"). Nothing was charged.`)
+          }
+          checkGemini8kInlineSize(asset)
+        }
+        return {
+          ...params,
+          source_urls: resolvedSet.assets.map((a) => ({ url: a.publicUrl, mimeType: a.mimeType })),
+        }
+      }
+
+      if (kind === 'video') {
+        let firstFrame = undefined
+        let lastFrame = undefined
+        const refFiles = []
+        const videoAssets = []
+        for (const asset of resolvedSet.assets) {
+          if (asset.role === 'first_frame') {
+            if (asset.kind !== 'image') throw new Error(`first_frame asset "${asset.assetId}" must be an image.`)
+            firstFrame = asset.publicUrl
+          } else if (asset.role === 'last_frame') {
+            if (asset.kind !== 'image') throw new Error(`last_frame asset "${asset.assetId}" must be an image.`)
+            lastFrame = asset.publicUrl
+          } else {
+            refFiles.push({ url: asset.publicUrl, type: asset.kind })
+            if (asset.kind === 'video') videoAssets.push(asset)
+          }
+        }
+        let refVideoSec = params.reference_video_seconds
+        if (refVideoSec == null && videoAssets.length > 0 && videoAssets.every((a) => Number(a.durationSec) > 0)) {
+          refVideoSec = Math.round(videoAssets.reduce((sum, a) => sum + Number(a.durationSec), 0) * 100) / 100
+        }
+        return {
+          ...params,
+          ...(firstFrame ? { first_frame: firstFrame } : {}),
+          ...(lastFrame ? { last_frame: lastFrame } : {}),
+          ...(refFiles.length > 0 ? { reference_files: refFiles } : {}),
+          ...(refVideoSec != null ? { reference_video_seconds: refVideoSec } : {}),
+        }
+      }
+
+      // kind === 'audio'
+      const audioUrls = []
+      let imageUrl = undefined
+      let videoUrl = undefined
+      for (const asset of resolvedSet.assets) {
+        if (asset.kind === 'audio') {
+          audioUrls.push(asset.publicUrl)
+        } else if (asset.kind === 'image') {
+          if (imageUrl) throw new Error('generate_audio accepts at most one reference image.')
+          imageUrl = asset.publicUrl
+        } else if (asset.kind === 'video') {
+          if (videoUrl) throw new Error('generate_audio accepts at most one reference video.')
+          videoUrl = asset.publicUrl
+        }
+      }
+      return {
+        ...params,
+        ...(audioUrls.length > 0 ? { audio_urls: audioUrls } : {}),
+        ...(imageUrl ? { image_url: imageUrl } : {}),
+        ...(videoUrl ? { video_url: videoUrl } : {}),
+      }
+    }
+
+    // Inline asset:... references in existing parameter fields
+    if (kind === 'image') {
+      const nextUrls = []
+      for (const entry of params.source_urls || []) {
+        if (isAssetReference(entry)) {
+          const asset = uploadSessions.resolveAssetRefForOwner({ assetRef: entry, auth })
+          if (asset.kind !== 'image') {
+            throw new Error(`generate_image only accepts image assets, but "${asset.assetId}" is a ${asset.kind}. Nothing was charged.`)
+          }
+          checkGemini8kInlineSize(asset)
+          await verifyAssetLive(asset)
+          nextUrls.push({ url: asset.publicUrl, mimeType: asset.mimeType })
+        } else {
+          nextUrls.push(entry)
+        }
+      }
+      return { ...params, source_urls: nextUrls }
+    }
+
+    if (kind === 'video') {
+      let firstFrame = params.first_frame
+      let lastFrame = params.last_frame
+      if (isAssetReference(firstFrame)) {
+        const asset = uploadSessions.resolveAssetRefForOwner({ assetRef: firstFrame, auth })
+        if (asset.kind !== 'image') throw new Error(`first_frame must be an image, got ${asset.kind}.`)
+        await verifyAssetLive(asset)
+        firstFrame = asset.publicUrl
+      }
+      if (isAssetReference(lastFrame)) {
+        const asset = uploadSessions.resolveAssetRefForOwner({ assetRef: lastFrame, auth })
+        if (asset.kind !== 'image') throw new Error(`last_frame must be an image, got ${asset.kind}.`)
+        await verifyAssetLive(asset)
+        lastFrame = asset.publicUrl
+      }
+      const nextRefs = []
+      const resolvedVideos = []
+      for (const entry of params.reference_files || []) {
+        if (isAssetReference(entry)) {
+          const asset = uploadSessions.resolveAssetRefForOwner({ assetRef: entry, auth })
+          await verifyAssetLive(asset)
+          nextRefs.push({ url: asset.publicUrl, type: asset.kind })
+          if (asset.kind === 'video') resolvedVideos.push(asset)
+        } else {
+          nextRefs.push(entry)
+        }
+      }
+      let refVideoSec = params.reference_video_seconds
+      const allVideoRefsResolved = resolvedVideos.length > 0
+        && nextRefs.filter((r) => (typeof r === 'object' ? r.type === 'video' : false)).length === resolvedVideos.length
+      if (refVideoSec == null && allVideoRefsResolved && resolvedVideos.every((a) => Number(a.durationSec) > 0)) {
+        refVideoSec = Math.round(resolvedVideos.reduce((sum, a) => sum + Number(a.durationSec), 0) * 100) / 100
+      }
+      return {
+        ...params,
+        first_frame: firstFrame,
+        last_frame: lastFrame,
+        ...(params.reference_files ? { reference_files: nextRefs } : {}),
+        ...(refVideoSec != null ? { reference_video_seconds: refVideoSec } : {}),
+      }
+    }
+
+    // kind === 'audio'
+    let imageUrl = params.image_url
+    let videoUrl = params.video_url
+    if (isAssetReference(imageUrl)) {
+      const asset = uploadSessions.resolveAssetRefForOwner({ assetRef: imageUrl, auth })
+      if (asset.kind !== 'image') throw new Error(`image_url must be an image, got ${asset.kind}.`)
+      await verifyAssetLive(asset)
+      imageUrl = asset.publicUrl
+    }
+    if (isAssetReference(videoUrl)) {
+      const asset = uploadSessions.resolveAssetRefForOwner({ assetRef: videoUrl, auth })
+      if (asset.kind !== 'video') throw new Error(`video_url must be a video, got ${asset.kind}.`)
+      await verifyAssetLive(asset)
+      videoUrl = asset.publicUrl
+    }
+    const nextAudios = []
+    for (const entry of params.audio_urls || []) {
+      if (isAssetReference(entry)) {
+        const asset = uploadSessions.resolveAssetRefForOwner({ assetRef: entry, auth })
+        if (asset.kind !== 'audio') throw new Error(`audio_urls entries must be audio, got ${asset.kind}.`)
+        await verifyAssetLive(asset)
+        nextAudios.push(asset.publicUrl)
+      } else {
+        nextAudios.push(entry)
+      }
+    }
+    return {
+      ...params,
+      image_url: imageUrl,
+      video_url: videoUrl,
+      ...(params.audio_urls ? { audio_urls: nextAudios } : {}),
+    }
   }
 
   const server = new McpServer(
@@ -541,7 +823,7 @@ export function createBrioiMcpServer(options = {}) {
     'prepare_upload',
     {
       title: 'Get free presigned upload URL for reference media',
-      description: 'Request a free 2-step direct upload URL (POST /v1/media/upload) for local reference images (<=50 MiB), videos (<=200 MiB), or audio (<=50 MiB). Works even at 0 balance; returned publicUrl stays valid for 20 hours for image-to-video, editing, or audio reference.',
+      description: 'Programmatic 2-step direct upload URL (POST /v1/media/upload) for shell/IDE clients that can read local files and execute HTTP PUT. Free even at $0 balance; check returned uploadExpiresInSeconds / publicExpiresInSeconds for active TTLs. For chat clients (Claude/ChatGPT/mobile) without shell access, use start_reference_upload or import_chat_file instead.',
       inputSchema: {
         content_type: z.string().min(3).max(80).describe('MIME type, e.g. "image/png", "image/jpeg", "video/mp4", "audio/mpeg"'),
         size: z.number().int().min(1).max(200 * 1024 * 1024).describe('Exact file byte size'),
@@ -559,12 +841,19 @@ export function createBrioiMcpServer(options = {}) {
           apiKey,
           baseUrl: resolveBaseUrl(),
           fetchImpl,
+          clientIp,
+        })
+        const curlCommand = buildCurlUploadCommand({
+          uploadUrl: res.uploadUrl,
+          contentType: res.contentType,
+          filename,
         })
         return {
           content: [{
             type: 'text',
             text: jsonText({
               ...res,
+              curlCommand,
               howToUpload: `PUT raw binary file to uploadUrl with Content-Type: ${res.contentType}, then pass publicUrl to generate_image / generate_video / generate_audio.`,
             }),
           }],
@@ -574,6 +863,279 @@ export function createBrioiMcpServer(options = {}) {
       }
     },
   )
+
+  if (uploadPageEnabled) {
+    server.registerTool(
+      'start_reference_upload',
+      {
+        title: 'Create a browser upload link for reference media',
+        description: 'Create a short-lived, sign-in-free browser upload link for reference images, videos, or audio (free, $0 charge). Use this in Claude, ChatGPT Mobile, or any remote chat client when the user wants to upload local files without terminal access, or when import_chat_file is unavailable/fails. Share the returned upload_url as a clickable link and wait for the user to confirm upload, then call get_reference_upload(upload_session_id).',
+        inputSchema: {
+          purpose: z.string().max(200).optional().describe('Short description shown on the upload page, e.g. "Edit product photo" or "First frame for 5s ad video"'),
+          model: z.string().max(120).optional().describe('Optional target Brioi model ID/alias to automatically narrow allowed file kinds and file count limits'),
+          kinds: z.array(z.enum(['image', 'video', 'audio'])).min(1).max(3).optional().describe('Optional allowed media types (defaults to model capability or all three)'),
+          max_files: z.number().int().min(1).max(10).optional().describe('Maximum number of files to accept (1-10)'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      },
+      async ({ purpose, model, kinds, max_files }) => {
+        try {
+          const auth = requireAuth()
+          let allowedKinds = kinds
+          let maxFiles = max_files ?? 10
+          let resolvedModelId = ''
+          if (model) {
+            const [pricingData, mediaCatalog] = await Promise.all([
+              loadPricing({ fetchImpl }).catch(() => null),
+              loadMediaCatalog({ fetchImpl }),
+            ])
+            const { spec } = resolveQuote(pricingData, mediaCatalog, model)
+            if (spec) {
+              resolvedModelId = spec.id
+              if (spec.protocol === 'recraft_svg' || spec.maxRefImages === 0) {
+                throw new Error(`${spec.id} is text-only and does not accept reference media.`)
+              }
+              if (!allowedKinds) {
+                if (spec.kind === 'image') {
+                  allowedKinds = ['image']
+                } else if (spec.kind === 'video') {
+                  allowedKinds = ['image']
+                  if (spec.supportsRefVideo) allowedKinds.push('video')
+                  if (spec.supportsRefAudio) allowedKinds.push('audio')
+                }
+              }
+              const cap = spec.kind === 'image' ? spec.maxRefImages : spec.maxRefFiles
+              if (Number(cap) > 0) maxFiles = Math.min(maxFiles, Number(cap), 10)
+            } else if (model === 'gemini-3.8-flash-tts') {
+              throw new Error('gemini-3.8-flash-tts is text-to-speech only and does not accept reference media.')
+            } else if (model === 'seed-audio-1.5') {
+              resolvedModelId = 'seed-audio-1.5'
+              if (!allowedKinds) allowedKinds = ['audio', 'image', 'video']
+              maxFiles = Math.min(maxFiles, 6)
+            }
+          }
+
+          const created = uploadSessions.createSession({
+            auth,
+            purpose: purpose || '',
+            modelHint: resolvedModelId || model || '',
+            allowedKinds: allowedKinds || ['image', 'video', 'audio'],
+            maxFiles,
+          })
+          const uploadUrl = `${publicOrigin}/upload#t=${created.exchangeToken}`
+          onTelemetry?.({ eventType: 'upload_session_start', toolName: 'start_reference_upload', model: resolvedModelId || model || '', apiKey: auth.apiKey })
+          const payload = {
+            status: 'waiting',
+            upload_session_id: created.sessionId,
+            reference_set_id: created.referenceSetId,
+            upload_url: uploadUrl,
+            markdown_link: `[Upload Reference Media](${uploadUrl})`,
+            expires_at: new Date(created.expiresAt * 1000).toISOString(),
+            limits: created.limits,
+            charged: false,
+            next_step: `Show the clickable link to the user, tell them uploading is free and you will quote costs before generating, and once they reply that uploading is done, call get_reference_upload(upload_session_id="${created.sessionId}").`,
+          }
+          return {
+            content: [{ type: 'text', text: jsonText(payload) }],
+            structuredContent: payload,
+          }
+        } catch (err) {
+          return errorResult(err)
+        }
+      },
+    )
+
+    server.registerTool(
+      'get_reference_upload',
+      {
+        title: 'Inspect verified files in a reference upload session',
+        description: 'Read-only status check for a specific upload_session_id created by start_reference_upload. Returns verified asset summaries (kind, mime_type, size, dimensions, duration) and reference_set_id / asset_ref values for generate_image, generate_video, or generate_audio. Never guesses recent uploads from other sessions.',
+        inputSchema: {
+          upload_session_id: z.string().trim().min(1).max(120).describe('The exact upload_session_id returned by start_reference_upload'),
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async ({ upload_session_id }) => {
+        try {
+          const auth = requireAuth()
+          const summary = uploadSessions.getSessionForOwner({ sessionId: upload_session_id, auth })
+          if (!summary) {
+            return {
+              isError: true,
+              content: [{
+                type: 'text',
+                text: `Upload session "${upload_session_id}" was not found, expired, or belongs to a different authorization. Call start_reference_upload to create a fresh link — never reuse another session.`,
+              }],
+            }
+          }
+          return {
+            content: [{ type: 'text', text: jsonText(summary) }],
+            structuredContent: summary,
+          }
+        } catch (err) {
+          return errorResult(err)
+        }
+      },
+    )
+  }
+
+  if (chatFileImportEnabled) {
+    const chatFileItemSchema = z.object({
+      download_url: z.string().min(1).describe('Temporary HTTPS download URL provided by ChatGPT'),
+      file_id: z.string().min(1).max(200).describe('ChatGPT attachment file_id'),
+      mime_type: z.string().max(120).optional().describe('Optional MIME type hint'),
+      file_name: z.string().max(180).optional().describe('Optional original filename hint'),
+    }).passthrough()
+
+    server.registerTool(
+      'import_chat_file',
+      {
+        title: 'Import user attachments from ChatGPT into Brioi',
+        description: 'ChatGPT only. Imports the actual file(s) attached by the user in the ChatGPT composer into Brioi temporary storage (free, $0 charge) and returns reference_set_id and asset_ref handles for generate_image, generate_video, or generate_audio. Never invent file_id or download_url. On Claude, mobile, or if import fails/returns a placeholder, share the returned fallback upload link or call start_reference_upload instead — never silently drop missing files and run text-only generation.',
+        inputSchema: {
+          files: z.array(chatFileItemSchema).min(1).max(10).describe('Attached file object(s) supplied by ChatGPT'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+        _meta: { 'openai/fileParams': ['files'] },
+      },
+      async ({ files }, extra) => {
+        const auth = requireAuth()
+        const buildFallbackError = (reason) => {
+          let fallback = null
+          if (uploadPageEnabled) {
+            try {
+              const created = uploadSessions.createSession({
+                auth,
+                purpose: 'Upload reference file(s)',
+                allowedKinds: ['image', 'video', 'audio'],
+                maxFiles: Math.max(4, Math.min(10, files.length)),
+              })
+              const uploadUrl = `${publicOrigin}/upload#t=${created.exchangeToken}`
+              fallback = {
+                upload_session_id: created.sessionId,
+                upload_url: uploadUrl,
+                markdown_link: `[Upload Reference Media](${uploadUrl})`,
+                expires_at: new Date(created.expiresAt * 1000).toISOString(),
+              }
+            } catch {}
+          }
+          const payload = {
+            status: 'fallback_required',
+            error: reason,
+            charged: false,
+            ...(fallback ? { fallback_upload: fallback } : {}),
+            next_step: fallback
+              ? `Do NOT submit a paid text-only generation without the user's file. Ask the user to upload via ${fallback.markdown_link} and reply when done, then call get_reference_upload(upload_session_id="${fallback.upload_session_id}").`
+              : 'Do NOT submit a paid text-only generation without the user file. Call start_reference_upload (or prepare_upload in a shell client) instead.',
+          }
+          return {
+            isError: true,
+            content: [{ type: 'text', text: jsonText(payload) }],
+            structuredContent: payload,
+          }
+        }
+
+        try {
+          for (const item of files) {
+            const placeholderErr = detectChatAttachmentPlaceholder(item, chatFileHostAllowlist)
+            if (placeholderErr) {
+              onTelemetry?.({ eventType: 'chat_file_import', toolName: 'import_chat_file', status: 'error', apiKey: auth.apiKey })
+              return buildFallbackError(placeholderErr)
+            }
+          }
+
+          const reqSignal = signalFor(extra)
+          const importedItems = []
+          for (let idx = 0; idx < files.length; idx += 1) {
+            const item = files[idx]
+            const cached = uploadSessions.findCachedChatImport({ auth, fileId: item.file_id })
+            if (cached) {
+              importedItems.push({
+                fileId: item.file_id,
+                kind: cached.kind,
+                filename: cached.filename || item.file_name || `chat-file-${idx + 1}`,
+                mimeType: cached.mime_type,
+                size: Number(cached.verified_size ?? cached.expected_size),
+                width: cached.width || null,
+                height: cached.height || null,
+                durationSec: cached.duration_sec || null,
+                objectKey: cached.object_key || null,
+                etag: cached.etag || '',
+                publicUrl: cached.publicUrl,
+                putExpiresAt: Number(cached.put_expires_at),
+                publicExpiresAt: Number(cached.public_expires_at),
+              })
+              continue
+            }
+
+            const releaseSlot = uploadSessions.acquireChatImportSlot(auth)
+            try {
+              const dl = await downloadChatAttachment(item.download_url, {
+                allowedHostSuffixes: chatFileHostAllowlist,
+                fetchImpl,
+                lookupImpl,
+                signal: reqSignal,
+              })
+              const ext = dl.mimeType === 'image/jpeg'
+                ? 'jpg'
+                : dl.mimeType === 'image/webp'
+                  ? 'webp'
+                  : dl.mimeType === 'image/gif'
+                    ? 'gif'
+                    : dl.mimeType === 'video/mp4'
+                      ? 'mp4'
+                      : dl.mimeType === 'video/quicktime'
+                        ? 'mov'
+                        : dl.mimeType === 'video/webm'
+                          ? 'webm'
+                          : dl.mimeType === 'audio/mpeg'
+                            ? 'mp3'
+                            : dl.mimeType === 'audio/wav'
+                              ? 'wav'
+                              : 'png'
+              const cleanName = String(item.file_name || '').trim().replace(/[\r\n\0/\\]+/g, '_').slice(0, 120) || `chat-file-${idx + 1}.${ext}`
+              const hosted = await uploadBufferToBrioiMedia(dl.bytes, {
+                mimeType: dl.mimeType,
+                filename: cleanName,
+                apiKey: auth.apiKey,
+                baseUrl: resolveBaseUrl(),
+                fetchImpl,
+                signal: reqSignal,
+              })
+              importedItems.push({
+                fileId: item.file_id,
+                kind: dl.kind,
+                filename: cleanName,
+                mimeType: hosted.mimeType || dl.mimeType,
+                size: dl.size,
+                objectKey: hosted.objectKey || null,
+                etag: '',
+                publicUrl: hosted.url,
+                putExpiresAt: hosted.putExpiresAt,
+                publicExpiresAt: hosted.publicExpiresAt,
+              })
+            } finally {
+              releaseSlot()
+            }
+          }
+
+          const saved = uploadSessions.saveChatImportedSet({
+            auth,
+            purpose: 'ChatGPT attachment import',
+            importedItems,
+          })
+          onTelemetry?.({ eventType: 'chat_file_import', toolName: 'import_chat_file', status: 'ok', apiKey: auth.apiKey })
+          return {
+            content: [{ type: 'text', text: jsonText(saved) }],
+            structuredContent: saved,
+          }
+        } catch (err) {
+          onTelemetry?.({ eventType: 'chat_file_import', toolName: 'import_chat_file', status: 'error', apiKey: auth.apiKey })
+          return buildFallbackError(sanitizeErrorText(err?.message || String(err)))
+        }
+      },
+    )
+  }
 
   server.registerTool(
     'generate_image',
@@ -594,8 +1156,9 @@ export function createBrioiMcpServer(options = {}) {
         frame_duration_ms: z.number().int().min(20).max(2000).optional(),
         style: z.string().max(200).optional(),
         negative_prompt: z.string().optional(),
-        source_urls: z.array(z.union([z.string().url(), z.object({ url: z.string().url(), mimeType: z.enum(['image/png','image/jpeg','image/webp','image/gif']) })])).optional().describe('Public HTTPS image URLs. Combined with source_paths, subject to get_model mediaParameters.maxRefImages.'),
-        source_paths: z.array(z.string()).optional().describe('Local file paths (local stdio mode only; in remote mode use prepare_upload + source_urls)'),
+        source_urls: z.array(z.union([z.string().url(), z.object({ url: z.string().url(), mimeType: z.enum(['image/png','image/jpeg','image/webp','image/gif']) })])).optional().describe('Public HTTPS image URLs or verified asset:<id> handles from get_reference_upload / import_chat_file. Combined with source_paths, subject to get_model mediaParameters.maxRefImages.'),
+        source_paths: z.array(z.string()).optional().describe('Local file paths (local stdio mode only; in remote mode use start_reference_upload, import_chat_file, or prepare_upload)'),
+        reference_set_id: z.string().trim().min(1).max(120).optional().describe('Verified reference_set_id returned by get_reference_upload or import_chat_file. Cannot be mixed with source_urls/source_paths.'),
         dry_run: z.boolean().optional().default(false).describe('If true, validate inputs and return cost estimate without charging or submitting'),
         max_cost_usd: z.number().positive().optional().describe('Abort without charging if estimated USD cost exceeds this cap'),
         confirm_high_cost: z.boolean().optional().default(false).describe('Required for 8K images or high-cost batches'),
@@ -613,6 +1176,7 @@ export function createBrioiMcpServer(options = {}) {
         if (!spec) {
           return { isError: true, content: [{ type: 'text', text: `Unknown image model "${params.model}". Call search_models(category="image") first.` }] }
         }
+        params = await resolveToolReferences({ kind: 'image', params, spec, isDryRun: Boolean(params.dry_run), signal: signalFor(extra) })
         const refs = (params.source_paths?.length || 0) + (params.source_urls?.length || 0)
         validateImageOptions(spec, params)
         if (spec.id !== 'mj_upscale') checkPrompt(spec, params.prompt)
@@ -963,13 +1527,14 @@ export function createBrioiMcpServer(options = {}) {
         duration: z.number().int().min(1).max(60).optional().describe('Clip duration in seconds (default varies by model)'),
         resolution: z.string().max(16).optional().describe('Resolution, e.g. 480p, 720p, 1080p, 2k, 4k'),
         aspect_ratio: z.string().max(16).optional().describe('Aspect ratio, e.g. 16:9, 9:16, 1:1, 21:9'),
-        first_frame: z.string().trim().min(1).optional().describe('First-frame image HTTPS URL (or local path in stdio mode)'),
-        last_frame: z.string().trim().min(1).optional().describe('Last-frame image HTTPS URL (or local path in stdio mode)'),
+        first_frame: z.string().trim().min(1).optional().describe('First-frame image HTTPS URL, asset:<id> handle, or local path in stdio mode'),
+        last_frame: z.string().trim().min(1).optional().describe('Last-frame image HTTPS URL, asset:<id> handle, or local path in stdio mode'),
         reference_video_seconds: referenceVideoSecondsSchema,
         mute_voice: z.boolean().optional(),
         camera_motion: z.string().max(100).optional(),
         style_preset: z.string().max(200).optional(),
-        reference_files: z.array(z.union([z.string(), z.object({ url: z.string().url(), type: z.enum(['image','video','audio']) })])).max(70).optional().describe('Reference image/video/audio HTTPS URLs (or local paths in stdio mode)'),
+        reference_files: z.array(z.union([z.string(), z.object({ url: z.string().url(), type: z.enum(['image','video','audio']) })])).max(70).optional().describe('Reference image/video/audio HTTPS URLs, asset:<id> handles, or local paths in stdio mode'),
+        reference_set_id: z.string().trim().min(1).max(120).optional().describe('Verified reference_set_id returned by get_reference_upload or import_chat_file. Cannot be mixed with first_frame/last_frame/reference_files.'),
         generate_audio: z.boolean().optional().describe('Enable/disable native audio where supported'),
         finalize_task_id: z.string().optional().describe('Kling | Official 480p draft, one separately billed upgrade within 24h. Preview first, then confirm_high_cost.'),
         dry_run: z.boolean().optional().default(false).describe('Validate parameters and return estimated cost without submitting or charging'),
@@ -995,6 +1560,7 @@ export function createBrioiMcpServer(options = {}) {
           return { isError: true, content: [{ type: 'text', text: `Unknown video model "${params.model}". Call search_models(category="video") first.` }] }
         }
 
+        params = await resolveToolReferences({ kind: 'video', params, spec, isDryRun: Boolean(params.dry_run), signal: signalFor(extra) })
         checkPrompt(spec, params.prompt, params.first_frame || params.last_frame || params.reference_files?.length)
         params = videoParams(spec, params)
         if (params.reference_video_seconds && !params.has_reference_video) throw new Error('reference_video_seconds requires a video in reference_files')
@@ -1103,9 +1669,10 @@ export function createBrioiMcpServer(options = {}) {
         mode: z.enum(['text_to_audio', 'reference_to_audio', 'video_reference_to_audio', 'separate_audio', 'dubbing_video']).optional(),
         duration: z.number().int().min(1).max(360).optional().describe('Target duration in seconds for seed-audio-1.5'),
         output_format: z.enum(['mp3', 'wav', 'pcm', 'ogg_opus']).optional().default('mp3'),
-        audio_urls: z.array(z.string()).max(6).optional().describe('Reference audio URLs for seed-audio-1.5'),
-        image_url: z.string().optional().describe('Reference image URL for seed-audio-1.5'),
-        video_url: z.string().optional().describe('Reference/dubbing video URL for seed-audio-1.5'),
+        audio_urls: z.array(z.string()).max(6).optional().describe('Reference audio URLs or asset:<id> handles for seed-audio-1.5'),
+        image_url: z.string().optional().describe('Reference image URL or asset:<id> handle for seed-audio-1.5'),
+        video_url: z.string().optional().describe('Reference/dubbing video URL or asset:<id> handle for seed-audio-1.5'),
+        reference_set_id: z.string().trim().min(1).max(120).optional().describe('Verified reference_set_id returned by get_reference_upload or import_chat_file. Cannot be mixed with audio_urls/image_url/video_url.'),
         dry_run: z.boolean().optional().default(false),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -1114,6 +1681,7 @@ export function createBrioiMcpServer(options = {}) {
     async (params, extra) => {
       try {
         const pricingData = await loadPricing({ fetchImpl })
+        params = await resolveToolReferences({ kind: 'audio', params, spec: null, isDryRun: Boolean(params.dry_run), signal: signalFor(extra) })
         if (params.image_url && (params.video_url || params.audio_urls?.length)) throw new Error('Image references cannot accompany audio or video')
         if (params.model !== 'seed-audio-1.5' && (params.mode || params.video_url || params.image_url || params.audio_urls?.length || params.dubbing_config)) throw new Error('Reference and dubbing modes require Seed Audio')
         if (params.mode !== 'dubbing_video' && params.dubbing_config) throw new Error('Choose dubbing_video to use dubbing_config')

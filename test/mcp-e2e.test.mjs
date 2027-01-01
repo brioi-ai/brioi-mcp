@@ -236,11 +236,15 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
     assert.equal(denyTarget.searchParams.get('error'), 'access_denied')
     assert.equal(denyTarget.searchParams.get('state'), 'cancel-s1')
 
-    // 5. Authenticated /mcp exposes all 13 tools and executes get_balance + dry_run + prepare_upload
+    // 5. Authenticated /mcp exposes all 16 remote tools (incl. reference upload & ChatGPT file import)
     const authHeaders = { Authorization: `Bearer ${tokenResp.access_token}` }
     const mcpList = await rpc(`${origin}/mcp`, 'tools/list', {}, authHeaders)
     assert.equal(mcpList.status, 200)
-    assert.equal(mcpList.json.result.tools.length, 13)
+    assert.equal(mcpList.json.result.tools.length, 16)
+    const toolNames = mcpList.json.result.tools.map((t) => t.name)
+    assert.ok(toolNames.includes('start_reference_upload'))
+    assert.ok(toolNames.includes('get_reference_upload'))
+    assert.ok(toolNames.includes('import_chat_file'))
 
     const bal = await rpc(`${origin}/mcp`, 'tools/call', { name: 'get_balance', arguments: {} }, authHeaders)
     const balObj = JSON.parse(bal.json.result.content[0].text)
@@ -294,13 +298,16 @@ test('HTTP E2E: /public zero-auth, /mcp 401 RFC9728, OAuth PKCE flow, Bearer sk-
     assert.equal(ttsObj.urls.length, 1)
     assert.match(ttsObj.urls[0], /^https:\/\/media\.brioi\.com\/tmp\/upload-/)
 
-    // 6. Direct Bearer sk- passthrough also works
+    // 6. Direct Bearer sk- passthrough also works and returns curlCommand + absolute timestamps
     const directUp = await rpc(`${origin}/mcp`, 'tools/call', {
       name: 'prepare_upload',
       arguments: { content_type: 'image/png', size: 12345, filename: 'ref.png' },
     }, { Authorization: 'Bearer sk-direct-api-key-test' })
     const upObj = JSON.parse(directUp.json.result.content[0].text)
     assert.match(upObj.publicUrl, /^https:\/\/media\.brioi\.com\/tmp\/upload-/)
+    assert.match(upObj.curlCommand, /^curl -fsS -X PUT /)
+    assert.ok(upObj.uploadExpiresAt > 0)
+    assert.ok(upObj.publicExpiresAt > 0)
   } finally {
     server.close()
     store.close()
