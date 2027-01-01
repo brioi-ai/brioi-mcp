@@ -59,7 +59,14 @@ const referenceVideoSecondsSchema = z.number().positive().max(360).optional().de
 export const SERVER_NAME = 'brioi-mcp'
 export const SERVER_VERSION = '1.0.10'
 
+function isWavBytes(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 12
+    && buf.toString('ascii', 0, 4) === 'RIFF'
+    && buf.toString('ascii', 8, 12) === 'WAVE'
+}
+
 function wrapPcmAsWav(pcmBytes, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
+  if (isWavBytes(pcmBytes)) return pcmBytes
   const header = Buffer.alloc(44)
   const byteRate = sampleRate * channels * (bitsPerSample / 8)
   const blockAlign = channels * (bitsPerSample / 8)
@@ -622,7 +629,7 @@ export function createBrioiMcpServer(options = {}) {
     'estimate_cost',
     {
       title: 'Estimate workload or task cost',
-      description: 'Deterministically estimate Brioi USD and CNY cost before running a model. Supports LLM tokens (with prompt cache read), per-second video/audio, token-billed Seedance Ark, per-call images (1K-8K), and capped image tokens.',
+      description: 'Deterministically estimate Brioi USD and CNY cost before running a model. Supports LLM and audio tokens (with prompt cache read), per-second video/audio, token-billed Seedance Ark, and per-call images (1K-8K, including reference-image fees where billed).',
       inputSchema: {
         model: z.string().min(1).max(120).describe('Brioi model ID or alias'),
         duration: z.number().min(1).max(360).optional().describe('Video or audio duration in seconds'),
@@ -1663,9 +1670,9 @@ export function createBrioiMcpServer(options = {}) {
         confirm_high_cost: z.boolean().optional().default(false),
         dubbing_config: z.object({ target_language: z.string().trim().min(1).max(40) }).passthrough().optional(),
         prompt: z.string().min(1).optional().describe('Text to speak (for TTS) or audio/SFX/music script (for Seed Audio 1.5)'),
-        model: z.enum(['seed-audio-1.5', 'gemini-3.8-flash-tts']).optional().default('seed-audio-1.5'),
-        voice: z.string().max(40).optional().describe('Voice name for gemini-3.8-flash-tts (e.g. Kore, Puck, Zephyr, Aoede, Charon)'),
-        style: z.string().max(200).optional().describe('Speaking tone hint for gemini-3.8-flash-tts'),
+        model: z.enum(['seed-audio-1.5', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']).optional().default('seed-audio-1.5'),
+        voice: z.string().max(40).optional().describe('Voice name for gemini-3.8-flash-tts / gemini-3.8-flash-lite-tts (e.g. Kore, Puck, Zephyr, Aoede, Charon)'),
+        style: z.string().max(200).optional().describe('Speaking tone hint for gemini-3.8-flash-tts / gemini-3.8-flash-lite-tts'),
         mode: z.enum(['text_to_audio', 'reference_to_audio', 'video_reference_to_audio', 'separate_audio', 'dubbing_video']).optional(),
         duration: z.number().int().min(1).max(360).optional().describe('Target duration in seconds for seed-audio-1.5'),
         output_format: z.enum(['mp3', 'wav', 'pcm', 'ogg_opus']).optional().default('mp3'),
@@ -1771,7 +1778,9 @@ export function createBrioiMcpServer(options = {}) {
           } else if (item.kind === 'inline_audio' && item.data) {
             let bytes = Buffer.from(item.data, 'base64')
             let mime = String(item.mimeType || 'audio/wav').toLowerCase()
-            if (mime.includes('l16') || mime.includes('pcm')) {
+            if (isWavBytes(bytes)) {
+              mime = 'audio/wav'
+            } else if (mime.includes('l16') || mime.includes('pcm') || mime === 'audio/wav' || mime === 'audio/x-wav') {
               const rateMatch = /rate=(\d+)/i.exec(mime)
               const rate = rateMatch ? Number(rateMatch[1]) : 24000
               bytes = wrapPcmAsWav(bytes, rate)
