@@ -144,6 +144,7 @@ export class OAuthStore {
       CREATE TABLE IF NOT EXISTS oauth_tokens (
         access_hash TEXT PRIMARY KEY,
         refresh_hash TEXT UNIQUE NOT NULL,
+        grant_id TEXT NOT NULL DEFAULT '',
         client_id TEXT NOT NULL,
         scope TEXT NOT NULL,
         resource TEXT,
@@ -173,6 +174,11 @@ export class OAuthStore {
       );
       CREATE INDEX IF NOT EXISTS idx_skill_device_code ON skill_device_tx(user_code);
     `)
+    const tokenCols = this.db.prepare('PRAGMA table_info(oauth_tokens)').all()
+    if (!tokenCols.some((c) => c.name === 'grant_id')) {
+      this.db.exec("ALTER TABLE oauth_tokens ADD COLUMN grant_id TEXT NOT NULL DEFAULT ''")
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON oauth_tokens(grant_id);')
     const skillCols = this.db.prepare('PRAGMA table_info(skill_device_tx)').all()
     if (!skillCols.some((c) => c.name === 'aff')) {
       this.db.exec("ALTER TABLE skill_device_tx ADD COLUMN aff TEXT NOT NULL DEFAULT ''")
@@ -392,22 +398,36 @@ export class OAuthStore {
     if (client_id && row.client_id !== client_id) {
       throw Object.assign(new Error('client_id mismatch'), { code: 'invalid_grant', status: 400 })
     }
-    // Rotate refresh token
-    this.db.prepare('UPDATE oauth_tokens SET revoked = 1 WHERE access_hash = ?').run(row.access_hash)
-    return this._issueTokenPair({
-      client_id: row.client_id,
-      scope: row.scope,
-      resource: row.resource,
-      encrypted_api_key: row.encrypted_api_key,
-      token_name: row.token_name,
-      username: row.username,
-      token_expires_at: row.refresh_expires_at,
-    })
+    // Rotate refresh token atomically while preserving the stable grant_id lineage.
+    const grantId = row.grant_id || row.access_hash
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const revoked = this.db.prepare('UPDATE oauth_tokens SET revoked = 1 WHERE access_hash = ? AND revoked = 0').run(row.access_hash)
+      if (revoked.changes !== 1) {
+        throw Object.assign(new Error('Invalid or expired refresh_token'), { code: 'invalid_grant', status: 400 })
+      }
+      const issued = this._issueTokenPair({
+        grant_id: grantId,
+        client_id: row.client_id,
+        scope: row.scope,
+        resource: row.resource,
+        encrypted_api_key: row.encrypted_api_key,
+        token_name: row.token_name,
+        username: row.username,
+        token_expires_at: row.refresh_expires_at,
+      })
+      this.db.exec('COMMIT')
+      return issued
+    } catch (err) {
+      try { this.db.exec('ROLLBACK') } catch {}
+      throw err
+    }
   }
 
-  _issueTokenPair({ client_id, scope, resource, encrypted_api_key, token_name, username, token_expires_at }) {
+  _issueTokenPair({ grant_id = '', client_id, scope, resource, encrypted_api_key, token_name, username, token_expires_at }) {
     const accessToken = randomToken('brioi_at_', 32)
     const refreshToken = randomToken('brioi_rt_', 32)
+    const stableGrantId = String(grant_id || '').trim() || randomToken('grt_', 18)
     const now = nowSec()
     const maxRefreshExp = token_expires_at && token_expires_at > now
       ? Math.min(token_expires_at, now + REFRESH_TOKEN_TTL_SEC)
@@ -415,11 +435,12 @@ export class OAuthStore {
     const accessExp = Math.min(now + ACCESS_TOKEN_TTL_SEC, maxRefreshExp)
 
     this.db.prepare(`
-      INSERT INTO oauth_tokens (access_hash, refresh_hash, client_id, scope, resource, encrypted_api_key, token_name, username, access_expires_at, refresh_expires_at, created_at, revoked)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      INSERT INTO oauth_tokens (access_hash, refresh_hash, grant_id, client_id, scope, resource, encrypted_api_key, token_name, username, access_expires_at, refresh_expires_at, created_at, revoked)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     `).run(
       sha256Hex(accessToken),
       sha256Hex(refreshToken),
+      stableGrantId,
       client_id,
       scope || 'mcp',
       resource || '',
@@ -444,7 +465,7 @@ export class OAuthStore {
     const raw = String(bearerToken || '').trim()
     if (!raw) return null
     if (raw.startsWith('sk-')) {
-      return { authType: 'api_key', apiKey: raw, clientId: 'direct-key', scope: 'mcp' }
+      return { authType: 'api_key', apiKey: raw, grantId: '', clientId: 'direct-key', scope: 'mcp' }
     }
     if (!raw.startsWith('brioi_at_')) return null
     const row = this.db.prepare('SELECT * FROM oauth_tokens WHERE access_hash = ?').get(sha256Hex(raw))
@@ -453,6 +474,7 @@ export class OAuthStore {
     return {
       authType: 'oauth',
       apiKey,
+      grantId: row.grant_id || row.access_hash,
       clientId: row.client_id,
       scope: row.scope,
       tokenName: row.token_name,
@@ -460,8 +482,29 @@ export class OAuthStore {
     }
   }
 
+  resolveActiveGrantApiKey(grantId) {
+    const id = String(grantId || '').trim()
+    if (!id) return null
+    const row = this.db.prepare(`
+      SELECT encrypted_api_key
+      FROM oauth_tokens
+      WHERE (grant_id = ? OR access_hash = ?)
+        AND revoked = 0
+        AND refresh_expires_at >= ?
+      ORDER BY created_at DESC
+      LIMIT 1
+    `).get(id, id, nowSec())
+    if (!row || !row.encrypted_api_key) return null
+    return decryptSecret(row.encrypted_api_key, this.secret)
+  }
+
   revokeToken(token) {
     const hash = sha256Hex(String(token || '').trim())
+    const row = this.db.prepare('SELECT grant_id FROM oauth_tokens WHERE access_hash = ? OR refresh_hash = ? LIMIT 1').get(hash, hash)
+    if (row?.grant_id) {
+      this.db.prepare('UPDATE oauth_tokens SET revoked = 1 WHERE grant_id = ? OR access_hash = ? OR refresh_hash = ?').run(row.grant_id, hash, hash)
+      return
+    }
     this.db.prepare('UPDATE oauth_tokens SET revoked = 1 WHERE access_hash = ? OR refresh_hash = ?').run(hash, hash)
   }
 

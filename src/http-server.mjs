@@ -6,11 +6,20 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { BalanceCache } from './balance-cache.mjs'
-import { fetchTokenUsage, getBaseUrl, sanitizeErrorText } from './brioi-client.mjs'
+import {
+  fetchTokenUsage,
+  getBaseUrl,
+  parseHostAllowlist,
+  prepareMediaUpload,
+  sanitizeErrorText,
+  verifyUploadedObject,
+} from './brioi-client.mjs'
 import { OAuthStore } from './oauth.mjs'
 import { createBrioiMcpServer, SERVER_VERSION } from './server.mjs'
 import { SyncJobManager } from './sync-jobs.mjs'
 import { McpTelemetry } from './telemetry.mjs'
+import { UPLOAD_PAGE_HTML } from './upload-page.mjs'
+import { UploadSessionStore } from './upload-sessions.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = join(__dirname, '..', 'public')
@@ -99,6 +108,30 @@ function parseBasicClientId(req) {
   }
 }
 
+function parseCookie(req, name) {
+  const raw = String(req.headers.cookie || '')
+  if (!raw) return ''
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx === -1) continue
+    const k = part.slice(0, idx).trim()
+    if (k === name) return decodeURIComponent(part.slice(idx + 1).trim())
+  }
+  return ''
+}
+
+function formatUploadCookie(value, maxAgeSec, isSecure) {
+  const parts = [
+    `brioi_up=${encodeURIComponent(value)}`,
+    'HttpOnly',
+    'SameSite=Strict',
+    'Path=/upload-api',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`,
+  ]
+  if (isSecure) parts.push('Secure')
+  return parts.join('; ')
+}
+
 function stripIpv4Mapped(raw) {
   const s = String(raw || '').trim()
   return s.toLowerCase().startsWith('::ffff:') ? s.slice(7) : s
@@ -134,11 +167,17 @@ export function createBrioiHttpApp({
   oauthSecret = process.env.MCP_OAUTH_SECRET || 'dev-local-secret-change-in-prod-32bytes',
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
+  lookupImpl,
   verifyKeyOnline = true,
   syncWaitMs,
   syncTimeoutMs,
   submitTimeoutMs,
   balanceCacheOptions,
+  uploadPageEnabled = String(process.env.MCP_UPLOAD_PAGE || 'on').trim().toLowerCase() !== 'off',
+  chatFileImportEnabled = String(process.env.MCP_CHAT_FILE_IMPORT || 'on').trim().toLowerCase() !== 'off',
+  chatFileHostAllowlist = parseHostAllowlist(process.env.CHAT_FILE_HOST_ALLOWLIST),
+  uploadConnectOrigins = [],
+  uploadSessionOptions = {},
 } = {}) {
   const cleanOrigin = publicOrigin.replace(/\/+$/, '')
   const store = new OAuthStore({ dbPath, secret: oauthSecret })
@@ -147,10 +186,16 @@ export function createBrioiHttpApp({
   const syncJobs = new SyncJobManager(store.db, {
     onEvent: (ev) => telemetry.record({ ...ev, endpoint: '/mcp' }),
   })
+  const uploadSessions = new UploadSessionStore(store.db, {
+    secret: oauthSecret,
+    oauthStore: store,
+    ...uploadSessionOptions,
+  })
   const rawClose = store.close.bind(store)
   store.close = () => {
     telemetry.close()
     syncJobs.close()
+    uploadSessions.close()
     balanceCache.clear()
     rawClose()
   }
@@ -158,6 +203,7 @@ export function createBrioiHttpApp({
     try {
       store.cleanupExpired()
       syncJobs.cleanupExpired()
+      uploadSessions.cleanupExpired()
       telemetry.cleanupExpired()
       balanceCache.cleanupExpired()
     } catch {}
@@ -193,8 +239,31 @@ export function createBrioiHttpApp({
   // Each POST owns a separate SDK transport. Route cancellation across requests
   // only within this worker and credential, without retaining bearer strings.
   const inFlight = new Map()
+  let server = null
 
-  async function handleMcp(req, res, { mode, apiKey }) {
+  function getEffectiveOrigin() {
+    if (cleanOrigin.endsWith(':0') && server) {
+      const addr = server.address()
+      if (addr && typeof addr === 'object' && addr.port) {
+        return cleanOrigin.replace(/:0$/, `:${addr.port}`)
+      }
+    }
+    return cleanOrigin
+  }
+
+  function isSameUploadOrigin(req) {
+    const origin = String(req.headers.origin || '').trim()
+    return Boolean(origin) && origin === getEffectiveOrigin()
+  }
+
+  const uploadCspConnect = [
+    "'self'",
+    'https://up.brioi.com',
+    'https://*.aliyuncs.com',
+    ...uploadConnectOrigins.map((o) => String(o || '').trim()).filter(Boolean),
+  ].join(' ')
+
+  async function handleMcp(req, res, { mode, apiKey, auth = null }) {
     const cors = getCorsHeaders(req)
     for (const [k, v] of Object.entries(cors)) res.setHeader(k, v)
 
@@ -322,11 +391,19 @@ export function createBrioiHttpApp({
       signal: controller?.signal,
       mode,
       apiKey,
+      auth,
       baseUrl,
       fetchImpl,
+      lookupImpl,
       clientIp,
+      publicOrigin: getEffectiveOrigin(),
       balanceCache: mode === 'remote' ? balanceCache : null,
       syncJobs: mode === 'remote' ? syncJobs : null,
+      uploadSessions: mode === 'remote' ? uploadSessions : null,
+      uploadPageEnabled: mode === 'remote' && uploadPageEnabled,
+      chatFileImportEnabled: mode === 'remote' && chatFileImportEnabled,
+      chatFileHostAllowlist,
+      onTelemetry: (ev) => telemetry.record({ ...ev, endpoint: endpointPath, clientUa }),
       syncWaitMs,
       syncTimeoutMs,
       submitTimeoutMs,
@@ -345,13 +422,17 @@ export function createBrioiHttpApp({
     await transport.handleRequest(req, res, parsedBody)
   }
 
-  const server = createServer(async (req, res) => {
+  server = createServer(async (req, res) => {
     const url = new URL(req.url || '/', cleanOrigin)
     const path = url.pathname.replace(/\/+$/, '') || '/'
 
     try {
       // CORS preflight
       if (req.method === 'OPTIONS') {
+        if (path === '/upload' || path.startsWith('/upload-api/')) {
+          res.writeHead(204, { Vary: 'Origin' })
+          return res.end()
+        }
         const isConsentApi =
           path.startsWith('/oauth/tx/') ||
           path === '/oauth/complete' ||
@@ -651,12 +732,211 @@ export function createBrioiHttpApp({
         return sendJson(res, 200, { revoked: true }, getCorsHeaders(req))
       }
 
+      // ---- Browser Reference Media Upload Page & API (/upload, /upload-api/*) ----
+
+      if (uploadPageEnabled && path === '/upload' && req.method === 'GET') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; media-src blob:; connect-src ${uploadCspConnect}; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`,
+        })
+        return res.end(UPLOAD_PAGE_HTML)
+      }
+
+      if (uploadPageEnabled && path === '/upload-api/peek' && req.method === 'POST') {
+        if (!isSameUploadOrigin(req)) {
+          return sendJson(res, 403, { error: 'forbidden_origin', error_description: 'Origin mismatch.' })
+        }
+        const body = await readBody(req)
+        const peeked = uploadSessions.peekExchangeToken(body.token)
+        if (!peeked) {
+          return sendJson(res, 200, { valid: false, status: 'expired' })
+        }
+        return sendJson(res, 200, peeked)
+      }
+
+      if (uploadPageEnabled && path === '/upload-api/exchange' && req.method === 'POST') {
+        if (!isSameUploadOrigin(req)) {
+          return sendJson(res, 403, { error: 'forbidden_origin', error_description: 'Origin mismatch.' })
+        }
+        if (String(req.headers['x-brioi-upload-intent'] || '').trim() !== '1') {
+          return sendJson(res, 400, { error: 'missing_intent', error_description: 'Missing upload intent header.' })
+        }
+        const body = await readBody(req)
+        const exchanged = uploadSessions.exchangeToken(body.token)
+        const isSecure = getEffectiveOrigin().startsWith('https://')
+        return sendJson(res, 200, {
+          csrfToken: exchanged.csrfToken,
+          session: exchanged.session,
+        }, {
+          'Set-Cookie': formatUploadCookie(exchanged.cookie, exchanged.maxAgeSec, isSecure),
+        })
+      }
+
+      if (uploadPageEnabled && path === '/upload-api/status' && req.method === 'GET') {
+        const cookie = parseCookie(req, 'brioi_up')
+        const authSess = uploadSessions.authenticateBrowserSession(cookie, { requireCsrf: false })
+        if (!authSess) {
+          return sendJson(res, 401, { error: 'session_expired', error_description: 'Upload session not found or expired.' })
+        }
+        return sendJson(res, 200, {
+          csrfToken: authSess.csrfToken,
+          session: authSess.summary,
+        })
+      }
+
+      if (uploadPageEnabled && path === '/upload-api/presign' && req.method === 'POST') {
+        if (!isSameUploadOrigin(req)) {
+          return sendJson(res, 403, { error: 'forbidden_origin', error_description: 'Origin mismatch.' })
+        }
+        const cookie = parseCookie(req, 'brioi_up')
+        const csrfHeader = String(req.headers['x-brioi-csrf'] || '').trim()
+        const authSess = uploadSessions.authenticateBrowserSession(cookie, { csrfToken: csrfHeader, requireCsrf: true })
+        if (!authSess) {
+          return sendJson(res, 401, { error: 'session_expired', error_description: 'Upload session expired or revoked.' })
+        }
+        const body = await readBody(req)
+        const slot = uploadSessions.reservePresignSlot({
+          sessionRow: authSess.row,
+          contentType: body.content_type || body.contentType,
+          size: body.size,
+          filename: body.filename,
+          role: body.role,
+        })
+        try {
+          const ticket = await prepareMediaUpload({
+            contentType: slot.mimeType,
+            size: slot.size,
+            filename: slot.filename,
+            apiKey: authSess.apiKey,
+            baseUrl,
+            fetchImpl,
+            clientIp: extractTrustedClientIp(req),
+          })
+          uploadSessions.attachPresignedTicket({
+            assetId: slot.assetId,
+            objectKey: ticket.objectKey,
+            publicUrl: ticket.publicUrl,
+            mimeType: ticket.contentType,
+            putExpiresAt: ticket.uploadExpiresAt,
+            publicExpiresAt: ticket.publicExpiresAt,
+          })
+          telemetry.record({
+            eventType: 'upload_presign',
+            endpoint: '/upload-api/presign',
+            apiKey: authSess.apiKey,
+            clientUa: req.headers['user-agent'],
+          })
+          return sendJson(res, 200, {
+            assetId: slot.assetId,
+            uploadUrl: ticket.uploadUrl,
+            uploadMethod: ticket.uploadMethod,
+            uploadHeaders: ticket.uploadHeaders,
+            uploadExpiresAt: ticket.uploadExpiresAt,
+            contentType: ticket.contentType,
+            size: slot.size,
+          })
+        } catch (err) {
+          uploadSessions.markAssetFailed(authSess.row.session_id, slot.assetId)
+          throw err
+        }
+      }
+
+      if (uploadPageEnabled && path === '/upload-api/complete' && req.method === 'POST') {
+        if (!isSameUploadOrigin(req)) {
+          return sendJson(res, 403, { error: 'forbidden_origin', error_description: 'Origin mismatch.' })
+        }
+        const cookie = parseCookie(req, 'brioi_up')
+        const csrfHeader = String(req.headers['x-brioi-csrf'] || '').trim()
+        const authSess = uploadSessions.authenticateBrowserSession(cookie, { csrfToken: csrfHeader, requireCsrf: true })
+        if (!authSess) {
+          return sendJson(res, 401, { error: 'session_expired', error_description: 'Upload session expired or revoked.' })
+        }
+        const body = await readBody(req)
+        const assetId = String(body.asset_id || body.assetId || '').trim()
+        const asset = uploadSessions.getAssetForVerification(authSess.row.session_id, assetId)
+        if (!asset) {
+          return sendJson(res, 404, { error: 'asset_not_found', error_description: 'Upload slot not found.' })
+        }
+        if (asset.status === 'verified') {
+          return sendJson(res, 200, {
+            asset: { asset_id: asset.asset_id, status: 'verified' },
+            session: authSess.summary,
+          })
+        }
+        try {
+          const verified = await verifyUploadedObject(asset.publicUrl, {
+            expectedSize: asset.expected_size,
+            expectedMime: asset.mime_type,
+            expectedKind: asset.kind,
+            fetchImpl,
+          })
+          const out = uploadSessions.markAssetVerified({
+            sessionId: authSess.row.session_id,
+            assetId: asset.asset_id,
+            verifiedSize: verified.size,
+            detectedMime: verified.detectedMime,
+            etag: verified.etag,
+            width: body.width,
+            height: body.height,
+            durationSec: body.duration_sec ?? body.durationSec,
+          })
+          telemetry.record({
+            eventType: 'upload_complete',
+            endpoint: '/upload-api/complete',
+            apiKey: authSess.apiKey,
+            clientUa: req.headers['user-agent'],
+          })
+          return sendJson(res, 200, out)
+        } catch (err) {
+          if (err?.code !== 'object_not_found' && err?.status === 400) {
+            uploadSessions.markAssetFailed(authSess.row.session_id, asset.asset_id)
+          }
+          throw err
+        }
+      }
+
+      if (uploadPageEnabled && path === '/upload-api/delete' && req.method === 'POST') {
+        if (!isSameUploadOrigin(req)) {
+          return sendJson(res, 403, { error: 'forbidden_origin', error_description: 'Origin mismatch.' })
+        }
+        const cookie = parseCookie(req, 'brioi_up')
+        const csrfHeader = String(req.headers['x-brioi-csrf'] || '').trim()
+        const authSess = uploadSessions.authenticateBrowserSession(cookie, { csrfToken: csrfHeader, requireCsrf: true })
+        if (!authSess) {
+          return sendJson(res, 401, { error: 'session_expired', error_description: 'Upload session expired or revoked.' })
+        }
+        const body = await readBody(req)
+        const session = uploadSessions.deleteAsset(authSess.row.session_id, body.asset_id || body.assetId || '')
+        return sendJson(res, 200, { deleted: true, session })
+      }
+
+      if (uploadPageEnabled && path === '/upload-api/revoke' && req.method === 'POST') {
+        if (!isSameUploadOrigin(req)) {
+          return sendJson(res, 403, { error: 'forbidden_origin', error_description: 'Origin mismatch.' })
+        }
+        const cookie = parseCookie(req, 'brioi_up')
+        const csrfHeader = String(req.headers['x-brioi-csrf'] || '').trim()
+        const authSess = uploadSessions.authenticateBrowserSession(cookie, { csrfToken: csrfHeader, requireCsrf: true })
+        if (!authSess) {
+          return sendJson(res, 401, { error: 'session_expired', error_description: 'Upload session expired or revoked.' })
+        }
+        uploadSessions.revokeSession(authSess.row.session_id)
+        const isSecure = getEffectiveOrigin().startsWith('https://')
+        return sendJson(res, 200, { revoked: true }, {
+          'Set-Cookie': formatUploadCookie('', 0, isSecure),
+        })
+      }
+
       // Public Zero-Auth MCP Endpoint (6 read-only tools: live pricing, cost estimation, docs, status)
       if (path === '/public' || path === '/docs') {
         return await handleMcp(req, res, { mode: 'public', apiKey: '' })
       }
 
-      // Primary Authenticated MCP Endpoint (OAuth 2.1 + Bearer sk- dual auth, all 13 tools)
+      // Primary Authenticated MCP Endpoint (OAuth 2.1 + Bearer sk- dual auth)
       if (path === '/mcp') {
         const bearer = parseBearer(req)
         const resolved = bearer ? store.resolveAccessToken(bearer) : null
@@ -675,24 +955,30 @@ export function createBrioiHttpApp({
             },
           )
         }
-        return await handleMcp(req, res, { mode: 'remote', apiKey: resolved.apiKey })
+        return await handleMcp(req, res, { mode: 'remote', apiKey: resolved.apiKey, auth: resolved })
       }
 
       return sendJson(res, 404, { error: 'not_found', message: 'Use /mcp (OAuth/Key) or /public (zero-auth pricing & docs).' })
     } catch (err) {
       const status = err?.status || 500
       const code = err?.code || (status >= 500 ? 'server_error' : 'invalid_request')
+      const extraHeaders = path === '/upload' || path.startsWith('/upload-api/')
+        ? { Vary: 'Origin' }
+        : getCorsHeaders(req)
+      if (status === 429 && Number(err?.retryAfterSeconds) > 0) {
+        extraHeaders['Retry-After'] = String(Math.ceil(Number(err.retryAfterSeconds)))
+      }
       return sendJson(res, status, {
         error: code,
         error_description: sanitizeErrorText(err?.message || 'Unexpected error'),
-      }, getCorsHeaders(req))
+      }, extraHeaders)
     }
   })
 
   server.requestTimeout = 360_000
   server.headersTimeout = 65_000
 
-  return { server, store, syncJobs, telemetry, balanceCache }
+  return { server, store, syncJobs, uploadSessions, telemetry, balanceCache }
 }
 
 // Run standalone when invoked directly

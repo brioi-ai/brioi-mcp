@@ -3,14 +3,17 @@ import { checkVideoReferences } from './media-limits.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { lookup } from 'node:dns/promises'
 import { existsSync, readFileSync } from 'node:fs'
+import https from 'node:https'
 import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { detectMimeFromBuffer, readLocalMediaFile, inferReferenceMime } from './media-store.mjs'
+import { detectMimeFromBuffer, normalizeUploadMime, readLocalMediaFile, inferReferenceMime, uploadCategoryFromMime } from './media-store.mjs'
 
-const MAX_REMOTE_DOWNLOAD_BYTES = 25 * 1024 * 1024 // 25 MiB cap for SSRF-guarded downloads
+export const MAX_REMOTE_DOWNLOAD_BYTES = 25 * 1024 * 1024 // 25 MiB cap for SSRF-guarded downloads
+export const DEFAULT_CHAT_IMPORT_MAX_BYTES = 20 * 1024 * 1024 // 20 MiB bounded buffer for ChatGPT attachment import
+export const DEFAULT_CHAT_FILE_HOST_ALLOWLIST = Object.freeze(['oaiusercontent.com'])
 
-function isPrivateIpAddress(ip) {
+export function isPrivateIpAddress(ip) {
   const s = String(ip || '').trim().toLowerCase()
   if (!s) return true
   if (s.startsWith('::ffff:')) return isPrivateIpAddress(s.slice(7))
@@ -90,6 +93,7 @@ export function sanitizeErrorText(text) {
     .replace(/Bearer\s+[A-Za-z0-9._-]{8,}/gi, 'Bearer ***')
     .replace(/\bsk-[A-Za-z0-9._-]{8,}\b/g, 'sk-***')
     .replace(/\bbrioi_(?:at|rt)_[A-Za-z0-9._-]{8,}\b/g, 'brioi_***')
+    .replace(/([?&](?:Signature|x-oss-signature|OSSAccessKeyId|x-oss-credential|sig)=)[^&\s"'<>]+/gi, '$1***')
     .slice(0, 600)
 }
 
@@ -323,11 +327,12 @@ export async function prepareMediaUpload({
   apiKey,
   baseUrl = getBaseUrl(),
   fetchImpl = fetch,
+  clientIp = '',
   signal,
 }) {
   const res = await fetchImpl(`${baseUrl}/v1/media/upload`, {
     method: 'POST',
-    headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }),
+    headers: getGatewayHeaders(apiKey, { 'Content-Type': 'application/json' }, clientIp),
     body: JSON.stringify({
       content_type: contentType,
       size: Number(size),
@@ -340,16 +345,434 @@ export async function prepareMediaUpload({
   if (!data?.upload_url || !data?.url) {
     throw new Error('Media upload endpoint did not return upload_url or url')
   }
+  const nowSec = Math.floor(Date.now() / 1000)
+  const uploadExpiresInSeconds = Number(data.upload_expires_in) > 0
+    ? Number(data.upload_expires_in)
+    : (contentType.startsWith('video/') ? 1800 : 300)
+  const publicExpiresInSeconds = Number(data.expires_in) > 0 ? Number(data.expires_in) : 72000
+  const uploadExpiresAt = Number(data.upload_expires_at) > 0
+    ? Number(data.upload_expires_at)
+    : nowSec + uploadExpiresInSeconds
+  const publicExpiresAt = Number(data.expires_at) > 0
+    ? Number(data.expires_at)
+    : nowSec + publicExpiresInSeconds
   return {
     uploadUrl: data.upload_url,
     uploadMethod: data.upload_method || 'PUT',
     uploadHeaders: data.upload_headers || { 'Content-Type': data.content_type || contentType },
     publicUrl: data.url,
+    objectKey: typeof data.object_key === 'string' && data.object_key.trim() ? data.object_key.trim() : null,
     mediaType: data.media_type || contentType.split('/')[0],
     contentType: data.content_type || contentType,
-    uploadExpiresInSeconds: data.upload_expires_in ?? (contentType.startsWith('video/') ? 1800 : 300),
-    publicExpiresInSeconds: data.expires_in ?? 72000,
-    expiresInSeconds: data.expires_in ?? 72000,
+    size: Number(data.size) > 0 ? Number(data.size) : Number(size),
+    uploadExpiresAt,
+    uploadExpiresInSeconds,
+    publicExpiresAt,
+    expiresAt: publicExpiresAt,
+    publicExpiresInSeconds,
+    expiresInSeconds: publicExpiresInSeconds,
+  }
+}
+
+function parseContentRangeTotal(rawHeader) {
+  const m = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(String(rawHeader || '').trim())
+  return m ? Number(m[1]) : null
+}
+
+async function readBoundedHeadBytes(res, maxHeadBytes = 64) {
+  if (!res?.body || typeof res.body.getReader !== 'function') {
+    const ab = await res.arrayBuffer()
+    return Buffer.from(ab).subarray(0, maxHeadBytes)
+  }
+  const reader = res.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (total < maxHeadBytes) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value && value.length > 0) {
+        const remaining = maxHeadBytes - total
+        chunks.push(Buffer.from(value.subarray(0, remaining)))
+        total += Math.min(value.length, remaining)
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {})
+  }
+  return Buffer.concat(chunks)
+}
+
+function looksLikeErrorDocument(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false
+  const text = buf.subarray(0, 64).toString('utf8').trimStart()
+  return /^(?:<!doctype|<html|<\?xml|<error|\{\s*"error")/i.test(text)
+}
+
+// Verify an uploaded OSS object using bounded Range GET (never HEAD, because
+// Aliyun OSS V1 signed GET URLs reject HEAD with 403 SignatureDoesNotMatch).
+export async function verifyUploadedObject(signedGetUrl, {
+  expectedSize,
+  expectedMime,
+  expectedKind,
+  fetchImpl = fetch,
+  timeoutMs = 15_000,
+  signal,
+}) {
+  const controller = new AbortController()
+  const reqSig = requestSignal(signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, timeoutMs)
+  let res
+  try {
+    res = await fetchImpl(signedGetUrl, {
+      method: 'GET',
+      headers: {
+        Range: 'bytes=0-63',
+        'Accept-Encoding': 'identity',
+      },
+      redirect: 'manual',
+      signal: reqSig,
+    })
+  } catch (err) {
+    throw new Error(`Could not verify uploaded object: ${sanitizeErrorText(err?.message || err)}`)
+  }
+
+  if (res.status === 404) {
+    await res.body?.cancel?.().catch(() => {})
+    throw Object.assign(new Error('Uploaded file not found in storage yet. Complete the upload before confirming.'), { status: 404, code: 'object_not_found' })
+  }
+  if (res.status !== 206 && res.status !== 200) {
+    await res.body?.cancel?.().catch(() => {})
+    throw Object.assign(new Error(`Storage verification failed (HTTP ${res.status}).`), { status: 502, code: 'verification_failed' })
+  }
+
+  const totalSize = res.status === 206
+    ? parseContentRangeTotal(res.headers.get('content-range'))
+    : Number(res.headers.get('content-length') || 0) || null
+  const head = await readBoundedHeadBytes(res, 64)
+  controller.abort()
+
+  const resolvedSize = totalSize ?? (res.status === 200 && head.length < 64 ? head.length : null)
+  if (expectedSize != null && resolvedSize != null && resolvedSize !== Number(expectedSize)) {
+    throw Object.assign(
+      new Error(`Uploaded file size mismatch (expected ${expectedSize} bytes, got ${resolvedSize} bytes).`),
+      { status: 400, code: 'size_mismatch' },
+    )
+  }
+  if (head.length === 0) {
+    throw Object.assign(new Error('Uploaded file is empty.'), { status: 400, code: 'empty_file' })
+  }
+  if (looksLikeErrorDocument(head)) {
+    throw Object.assign(new Error('Uploaded object is not a valid media file.'), { status: 400, code: 'invalid_media' })
+  }
+
+  const normExpectedMime = normalizeUploadMime(expectedMime)
+  let detectedMime = detectMimeFromBuffer(head, '')
+  if (!detectedMime && normExpectedMime === 'audio/aac' && head.length >= 2 && head[0] === 0xff && (head[1] & 0xf6) === 0xf0) {
+    detectedMime = 'audio/aac'
+  }
+  if (detectedMime === 'image/heic' || detectedMime === 'image/avif') {
+    throw Object.assign(
+      new Error(`Unsupported image format (${detectedMime}). Convert HEIC/AVIF to JPEG, PNG, or WebP before uploading.`),
+      { status: 400, code: 'unsupported_format' },
+    )
+  }
+  if (!detectedMime) {
+    throw Object.assign(new Error('Uploaded file signature does not match any supported image, video, or audio format.'), { status: 400, code: 'invalid_signature' })
+  }
+  // ISO-BMFF container (ftyp) can be video/mp4, video/quicktime, or audio/mp4 (.m4a).
+  if (detectedMime === 'video/mp4' && (normExpectedMime === 'video/quicktime' || normExpectedMime === 'audio/mp4')) {
+    detectedMime = normExpectedMime
+  }
+  const detectedKind = uploadCategoryFromMime(detectedMime)
+  if (!detectedKind || (expectedKind && detectedKind !== expectedKind)) {
+    throw Object.assign(
+      new Error(`Uploaded file type (${detectedMime}) does not match expected category (${expectedKind || normExpectedMime}).`),
+      { status: 400, code: 'mime_mismatch' },
+    )
+  }
+
+  return {
+    ok: true,
+    size: resolvedSize ?? Number(expectedSize),
+    detectedMime,
+    kind: detectedKind,
+    etag: String(res.headers.get('etag') || '').trim(),
+  }
+}
+
+// Defense-in-depth TOCTOU check before charging while a presigned PUT URL is still unexpired.
+export async function verifyObjectEtagUnchanged(signedGetUrl, {
+  expectedSize,
+  expectedEtag,
+  fetchImpl = fetch,
+  timeoutMs = 10_000,
+  signal,
+}) {
+  const controller = new AbortController()
+  const reqSig = requestSignal(signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, timeoutMs)
+  const res = await fetchImpl(signedGetUrl, {
+    method: 'GET',
+    headers: {
+      Range: 'bytes=0-0',
+      'Accept-Encoding': 'identity',
+    },
+    redirect: 'manual',
+    signal: reqSig,
+  })
+  try {
+    if (res.status !== 206 && res.status !== 200) {
+      throw new Error(`Reference media is no longer accessible (HTTP ${res.status}). Re-upload before generating.`)
+    }
+    const totalSize = res.status === 206
+      ? parseContentRangeTotal(res.headers.get('content-range'))
+      : Number(res.headers.get('content-length') || 0) || null
+    if (expectedSize != null && totalSize != null && totalSize !== Number(expectedSize)) {
+      throw new Error('Reference media changed after verification (size mismatch). Re-upload before generating.')
+    }
+    const freshEtag = String(res.headers.get('etag') || '').trim()
+    if (expectedEtag && freshEtag && freshEtag !== expectedEtag) {
+      throw new Error('Reference media changed after verification (ETag mismatch). Re-upload before generating.')
+    }
+  } finally {
+    await res.body?.cancel?.().catch(() => {})
+    controller.abort()
+  }
+}
+
+export function parseHostAllowlist(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s || '').trim().toLowerCase().replace(/^\*\./, '').replace(/^\./, '')).filter(Boolean)
+  }
+  const str = String(raw || '').trim()
+  if (!str) return [...DEFAULT_CHAT_FILE_HOST_ALLOWLIST]
+  return str.split(',').map((s) => s.trim().toLowerCase().replace(/^\*\./, '').replace(/^\./, '')).filter(Boolean)
+}
+
+export function isHostInAllowlist(hostname, allowlist) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '')
+  if (!host) return false
+  for (const suffix of allowlist || []) {
+    const clean = String(suffix || '').trim().toLowerCase().replace(/^\*\./, '').replace(/^\./, '')
+    if (!clean) continue
+    if (host === clean || host.endsWith(`.${clean}`)) return true
+  }
+  return false
+}
+
+function pinnedHttpsDownload(parsedUrl, pinnedRecord, { maxBytes, timeoutMs, signal }) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const done = (err, val) => {
+      if (settled) return
+      settled = true
+      if (err) reject(err)
+      else resolve(val)
+    }
+
+    const req = https.request({
+      protocol: 'https:',
+      hostname: parsedUrl.hostname,
+      port: 443,
+      path: `${parsedUrl.pathname}${parsedUrl.search}`,
+      method: 'GET',
+      servername: parsedUrl.hostname,
+      headers: {
+        Host: parsedUrl.hostname,
+        'Accept-Encoding': 'identity',
+      },
+      lookup: (_host, opts, cb) => {
+        if (typeof opts === 'function') {
+          opts(null, pinnedRecord.address, pinnedRecord.family)
+          return
+        }
+        if (opts && opts.all) {
+          cb(null, [{ address: pinnedRecord.address, family: pinnedRecord.family }])
+          return
+        }
+        cb(null, pinnedRecord.address, pinnedRecord.family)
+      },
+    }, (res) => {
+      const status = res.statusCode || 0
+      if (status >= 300 && status < 400) {
+        res.resume()
+        return done(Object.assign(new Error('Redirects are not allowed when importing chat attachments.'), { code: 'redirect_blocked' }))
+      }
+      if (status !== 200) {
+        res.resume()
+        return done(Object.assign(new Error(`Attachment download failed from ${parsedUrl.hostname} (HTTP ${status}).`), { status, code: 'download_failed' }))
+      }
+      const cl = Number(res.headers['content-length'] || 0)
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        res.destroy()
+        return done(Object.assign(new Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB import limit.`), { code: 'file_too_large' }))
+      }
+      const chunks = []
+      let total = 0
+      res.on('data', (chunk) => {
+        total += chunk.length
+        if (total > maxBytes) {
+          res.destroy()
+          return done(Object.assign(new Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB import limit.`), { code: 'file_too_large' }))
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () => {
+        done(null, {
+          bytes: Buffer.concat(chunks),
+          contentType: String(res.headers['content-type'] || ''),
+        })
+      })
+      res.on('error', (err) => done(new Error(`Attachment download interrupted from ${parsedUrl.hostname}: ${sanitizeErrorText(err?.message || err)}`)))
+    })
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Attachment download timed out from ${parsedUrl.hostname}.`))
+    }, timeoutMs)
+    timer.unref?.()
+
+    const onAbort = () => req.destroy(signal?.reason || new Error('Attachment download aborted'))
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    req.on('close', () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    })
+    req.on('error', (err) => done(new Error(`Attachment download failed from ${parsedUrl.hostname}: ${sanitizeErrorText(err?.message || err)}`)))
+    req.end()
+  })
+}
+
+export async function downloadChatAttachment(rawUrl, {
+  allowedHostSuffixes = DEFAULT_CHAT_FILE_HOST_ALLOWLIST,
+  maxBytes = DEFAULT_CHAT_IMPORT_MAX_BYTES,
+  timeoutMs = 45_000,
+  fetchImpl = fetch,
+  lookupImpl = lookup,
+  signal,
+} = {}) {
+  let parsed
+  try {
+    parsed = new URL(String(rawUrl || '').trim())
+  } catch {
+    throw Object.assign(new Error('Invalid attachment download URL.'), { code: 'invalid_url' })
+  }
+  if (parsed.protocol !== 'https:') {
+    throw Object.assign(new Error('Attachment download URL must use HTTPS.'), { code: 'invalid_protocol' })
+  }
+  if (parsed.username || parsed.password) {
+    throw Object.assign(new Error('Attachment download URL must not contain credentials.'), { code: 'invalid_url' })
+  }
+  if (parsed.port && parsed.port !== '443') {
+    throw Object.assign(new Error('Attachment download URL must use standard HTTPS port 443.'), { code: 'invalid_port' })
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!isHostInAllowlist(host, allowedHostSuffixes)) {
+    throw Object.assign(new Error(`Attachment download host "${host}" is not in the allowed chat attachment host list.`), { code: 'host_not_allowed', host })
+  }
+  if (isIP(host)) {
+    throw Object.assign(new Error('Direct IP attachment URLs are not allowed.'), { code: 'host_not_allowed', host })
+  }
+
+  let pinnedRecord = null
+  const usePinnedHttps = fetchImpl === fetch
+  if (usePinnedHttps || lookupImpl !== lookup) {
+    const records = await lookupImpl(host, { all: true })
+    if (!Array.isArray(records) || records.length === 0) {
+      throw Object.assign(new Error(`Could not resolve attachment host "${host}".`), { code: 'dns_failed', host })
+    }
+    for (const rec of records) {
+      if (isPrivateIpAddress(rec.address)) {
+        throw Object.assign(new Error(`Blocked attachment host "${host}" resolving to private or loopback address.`), { code: 'ssrf_blocked', host })
+      }
+    }
+    pinnedRecord = records[0]
+  }
+
+  let bytes
+  let contentType = ''
+  if (usePinnedHttps) {
+    const dl = await pinnedHttpsDownload(parsed, pinnedRecord, { maxBytes, timeoutMs, signal })
+    bytes = dl.bytes
+    contentType = dl.contentType
+  } else {
+    const res = await fetchImpl(parsed.toString(), {
+      method: 'GET',
+      headers: { 'Accept-Encoding': 'identity' },
+      redirect: 'manual',
+      signal: requestSignal(signal, timeoutMs),
+    })
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => {})
+      throw Object.assign(new Error('Redirects are not allowed when importing chat attachments.'), { code: 'redirect_blocked', host })
+    }
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {})
+      throw Object.assign(new Error(`Attachment download failed from ${host} (HTTP ${res.status}).`), { status: res.status, code: 'download_failed', host })
+    }
+    const cl = Number(res.headers.get('content-length') || 0)
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      await res.body?.cancel?.().catch(() => {})
+      throw Object.assign(new Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB import limit.`), { code: 'file_too_large', host })
+    }
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader()
+      const chunks = []
+      let total = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value && value.length > 0) {
+            total += value.length
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => {})
+              throw Object.assign(new Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB import limit.`), { code: 'file_too_large', host })
+            }
+            chunks.push(Buffer.from(value))
+          }
+        }
+      } catch (err) {
+        await reader.cancel().catch(() => {})
+        throw err
+      }
+      bytes = Buffer.concat(chunks)
+    } else {
+      bytes = Buffer.from(await res.arrayBuffer())
+      if (bytes.length > maxBytes) {
+        throw Object.assign(new Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB import limit.`), { code: 'file_too_large', host })
+      }
+    }
+    contentType = String(res.headers.get('content-type') || '')
+  }
+
+  if (!bytes || bytes.length === 0) {
+    throw Object.assign(new Error('Downloaded attachment is empty.'), { code: 'empty_file', host })
+  }
+  if (looksLikeErrorDocument(bytes)) {
+    throw Object.assign(new Error('Downloaded attachment is not a recognizable media file.'), { code: 'invalid_media', host })
+  }
+
+  const detectedMime = detectMimeFromBuffer(bytes, '')
+  if (detectedMime === 'image/heic' || detectedMime === 'image/avif') {
+    throw Object.assign(
+      new Error(`Unsupported image format (${detectedMime}). Please convert HEIC/AVIF to JPEG, PNG, or WebP and retry or use the browser upload link.`),
+      { code: 'unsupported_format', host },
+    )
+  }
+  const kind = uploadCategoryFromMime(detectedMime)
+  if (!detectedMime || !kind) {
+    throw Object.assign(
+      new Error('Unsupported attachment format. Supported: PNG, JPEG, WebP, GIF, MP4, MOV, WebM, MP3, WAV, M4A, AAC, OGG.'),
+      { code: 'unsupported_format', host },
+    )
+  }
+  return {
+    bytes,
+    size: bytes.length,
+    mimeType: detectedMime,
+    kind,
+    host,
+    rawContentType: contentType,
   }
 }
 
@@ -433,7 +856,11 @@ export async function uploadBufferToBrioiMedia(bytes, {
       }
       return {
         url: presigned.publicUrl,
+        objectKey: presigned.objectKey,
         mimeType: presigned.contentType || mimeType,
+        size: bytes.length,
+        putExpiresAt: presigned.uploadExpiresAt,
+        publicExpiresAt: presigned.publicExpiresAt,
         expiresInSeconds: presigned.expiresInSeconds,
       }
     } catch (err) {

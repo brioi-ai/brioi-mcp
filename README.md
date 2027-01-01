@@ -33,7 +33,7 @@ Using Brioi MCP, first estimate the cost for 2 Nano Banana 3 (1K) studio shots o
 
 | Endpoint | Auth | Tools | Best For |
 | :--- | :--- | :---: | :--- |
-| **`https://mcp.brioi.com/mcp`** | **OAuth 2.1 (browser sign-in)** or `Authorization: Bearer sk-...` | **13 tools** | Full multimodal generation, cost estimation, balance check, docs & status |
+| **`https://mcp.brioi.com/mcp`** | **OAuth 2.1 (browser sign-in)** or `Authorization: Bearer sk-...` | **16 tools** | Full multimodal generation, browser/chat reference media uploads, cost estimation, balance check, docs & status |
 | **`https://mcp.brioi.com/public`** | **None (zero auth)** | **6 read-only tools** | Instant live pricing comparison, workload cost estimation, docs search & status check without signing in |
 
 > **Spend-capped OAuth keys:** When you approve browser sign-in on `vip.brioi.com/oauth/mcp`, Brioi automatically creates a dedicated key named `MCP · <client>` with an editable spend cap (default `$10`) and expiry (default 30 days). You can inspect every request, change the cap, or revoke access anytime in [`vip.brioi.com/keys`](https://vip.brioi.com/keys).
@@ -90,7 +90,7 @@ Run directly via `npx` (`Node >= 20.3`, no global install needed):
 
 Or verify locally with `npx -y @brioi-ai/mcp@latest --self-test` (a standalone zero-dependency bundle is also attached to every [GitHub Release](https://github.com/brioi-ai/brioi-mcp/releases/latest)).
 
-## Tools (13 Total)
+## Tools (16 Remote / 6 Public)
 
 | Tool | Auth | Charge | Purpose |
 | :--- | :---: | :---: | :--- |
@@ -100,10 +100,13 @@ Or verify locally with `npx -y @brioi-ai/mcp@latest --self-test` (a standalone z
 | `search_docs` | Public | Free | Search 34+ bilingual (en/zh) Brioi API guides |
 | `get_doc` | Public | Free | Read full Markdown documentation by slug |
 | `get_service_status` | Public | Free | Live gateway status, active incidents & 24h model availability |
-| `prepare_upload` | OAuth / Key | **Free** | Use the PUT URL within 5 minutes for images/audio or 30 minutes for videos. The public link lasts 20 hours |
-| `generate_image` | OAuth / Key | Paid | Generate or edit 1–4 images (Nano Banana 3 1K–8K, GPT Image 2.6 w/ GIF, Seedream 5.5, Muse Image 2.0) with `dry_run` & `max_cost_usd` guard |
-| `generate_video` | OAuth / Key | Paid | Submit async video jobs (MAGI-2.5 70-ref 1080p audio, Seedance 2.6/2.5, Kling 4.5 + 480p→1080p finalize, Muse Video 2.0, PixVerse V7, HappyWan) with `dry_run` & `max_cost_usd` guard |
-| `generate_audio` | OAuth / Key | Paid | Generate speech (Gemini 3.8 Flash TTS) or audio/music/stems/dubbing (Seed Audio 1.5) |
+| `start_reference_upload` | OAuth / Key (Remote) | **Free** | Create a sign-in-free browser upload link (`/upload`) for images, videos, or audio from Claude, ChatGPT Mobile, or any remote chat client |
+| `get_reference_upload` | OAuth / Key (Remote) | **Free** | Inspect verified files in a specific `upload_session_id` and get `reference_set_id` / `asset:<id>` handles |
+| `import_chat_file` | OAuth / Key (Remote) | **Free** | ChatGPT `openai/fileParams` attachment importer with SSRF allowlist, magic-byte validation, dedup, and automatic browser-upload fallback |
+| `prepare_upload` | OAuth / Key | **Free** | Programmatic direct-upload presigner with ready-to-run `curlCommand` for shell/IDE clients (check returned TTL fields) |
+| `generate_image` | OAuth / Key | Paid | Generate or edit 1–4 images (Nano Banana 3 1K–8K, GPT Image 2.6 w/ GIF, Seedream 5.5, Muse Image 2.0) with `reference_set_id`, `dry_run` & `max_cost_usd` guard |
+| `generate_video` | OAuth / Key | Paid | Submit async video jobs (MAGI-2.5 70-ref 1080p audio, Seedance 2.6/2.5, Kling 4.5 + 480p→1080p finalize, Muse Video 2.0, PixVerse V7, HappyWan) with `reference_set_id`, `dry_run` & `max_cost_usd` guard |
+| `generate_audio` | OAuth / Key | Paid | Generate speech (Gemini 3.8 Flash TTS) or audio/music/stems/dubbing (Seed Audio 1.5) with `reference_set_id` support |
 | `test_chat` | OAuth / Key | Paid | Lightweight non-streaming LLM test message (Claude 5.5, GPT-6.3, Gemini 4, DeepSeek V4, Qwen 4 Max) |
 | `get_task` | OAuth / Key | Free | Poll async video/image/audio tasks (and slow `mcp_sync:...` Nano Banana 3 renders on remote MCP) with `wait_seconds` (up to 45 seconds per call). Check billing history for settlement |
 | `get_balance` | OAuth / Key | Free | Inspect MCP key remaining cap, spend, expiry & wallet balance (read-only) |
